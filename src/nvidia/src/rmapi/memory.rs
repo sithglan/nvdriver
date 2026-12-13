@@ -441,6 +441,54 @@ fn resources_for_arch(
             3 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
             _ => 0x08, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE
         }
+    } else if !turing_plus && params.kind == 1 && ((params.attr >> 16) & 3) == 2 {
+        // `_nv043841rm` (`memmgrChooseKindZ_GM200`) + `_nv043840rm` (`memmgrChooseKindZ_GM107`):
+        // pre-Turing uncompressed Z/S PTE kinds for BLOCK_LINEAR depth/stencil buffers
+        // (matching `_nv043843rm` `memmgrChooseKind_GM107`).
+        let depth = params.attr & 0x7;
+        let aa = (params.attr >> 4) & 0xf;
+        let zformat = (params.attr >> 18) & 1;
+        let zspacking = (params.attr >> 19) & 7;
+        let zkind = if zspacking == 0 && depth == 1 {
+            0x2a // NV_MMU_PTE_KIND_S8 (`_nv043841rm` GM200+)
+        } else if zformat == 0 {
+            match zspacking {
+                0 | 3 => 0x46, // NV_MMU_PTE_KIND_Z24S8
+                1 => 0x11,     // NV_MMU_PTE_KIND_S8Z24
+                4 => match aa {
+                    7 => 0x27,
+                    8 => 0x26,
+                    9 => 0x28,
+                    10 => 0x29,
+                    _ => 0x11,
+                },
+                6 => match aa {
+                    7 => 0x8c,
+                    8 => 0x8b,
+                    9 => 0x8d,
+                    10 => 0x8e,
+                    _ => 0,
+                },
+                7 => 0x01, // NV_MMU_PTE_KIND_Z16
+                _ => 0,
+            }
+        } else {
+            match zspacking {
+                2 => 0x7b, // NV_MMU_PTE_KIND_ZF32
+                5 => match aa {
+                    7 => 0xa8,
+                    8 => 0xa7,
+                    9 => 0xa9,
+                    10 => 0xaa,
+                    _ => 0xc3, // NV_MMU_PTE_KIND_ZF32_X24S8
+                },
+                _ => 0,
+            }
+        };
+        if zkind == 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        zkind
     } else if params.attr & 0x2_0000 != 0 {
         0xfe
     } else {
@@ -4818,6 +4866,53 @@ mod tests {
         }
         // what resources_for_arch hands a Turing+ depth surface (S8Z24) must not reach a GB20x PTE
         assert_eq!(gmk_only_kind(0x03), 0x06);
+    }
+
+    #[test]
+    fn pre_turing_depth_stencil_pte_kinds_match_gm200_memmgr() {
+        // `_nv043841rm` (`memmgrChooseKindZ_GM200`) + `_nv043840rm` (`memmgrChooseKindZ_GM107`):
+        // (depth, zformat, zspacking, expected_pte_kind).
+        let cases = [
+            (1u32, 0u32, 0u32, 0x2au32), // S8 (8-bit stencil)
+            (4, 0, 1, 0x11),             // S8Z24
+            (4, 0, 0, 0x46),             // Z24S8
+            (4, 0, 3, 0x46),             // Z24S8 (packing 3)
+            (2, 0, 7, 0x01),             // Z16
+            (4, 1, 2, 0x7b),             // ZF32
+            (5, 1, 5, 0xc3),             // ZF32_X24S8
+        ];
+        for (depth, zformat, zspacking, expected) in cases {
+            let mut p = Params {
+                owner: 1,
+                kind: 1, // NVOS32_TYPE_DEPTH
+                flags: 0,
+                attr: depth
+                    | 0x2_0000 // BLOCK_LINEAR
+                    | (zformat << 18)
+                    | (zspacking << 19)
+                    | (2 << 23) // PAGE_SIZE_BIG
+                    | (2 << 27), // PHYSICALITY_CONTIGUOUS
+                format: 0,
+                attr2: 0,
+                compression: 0,
+                zcull: 0,
+                range_lo: 0,
+                range_hi: 0,
+                size: 0x1_0000,
+                alignment: 0,
+                offset: 0,
+                limit: 0,
+                address: 0,
+                space: 0,
+                internal: 0,
+            };
+            let res = resources_for_arch(&mut p, Space::Framebuffer, false, false);
+            assert!(res.is_ok(), "depth={depth} zf={zformat} zs={zspacking}: {res:?}");
+            assert_eq!(
+                p.format, expected,
+                "depth={depth} zf={zformat} zs={zspacking}"
+            );
+        }
     }
 
     fn none(_: usize) -> Option<Extent> {

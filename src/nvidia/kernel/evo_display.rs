@@ -292,14 +292,17 @@ unsafe fn setup_maxwell_bar1(
         if vram_bytes < 0x2000_0000 || mapped < 0x0800_0000 {
             return;
         }
-        let mmu_ctrl = rd32(pci, REG_PFB_PRI_MMU_CTRL);
+        let mut mmu_ctrl = rd32(pci, REG_PFB_PRI_MMU_CTRL);
         if (mmu_ctrl >> 20) == 0xbad || mmu_ctrl == u32::MAX {
             return;
         }
-        // On Maxwell2 (`GM200+`), `NV_PFB_PRI_MMU_CTRL[11]` (`0x800`, `USE_PDB_BIG_PAGE_SIZE`)
-        // selects per-VAS big page size from `RAMIN+0x200[11]` (`0 = 128 KiB`, `1 = 64 KiB`),
-        // ignoring legacy `NV_PFB_PRI_MMU_CTRL[0]`. Since `v1_inst_block_words` leaves bit 11 = 0,
-        // use 128 KiB big pages whenever bit 11 of `MMU_CTRL` is set.
+        // On Maxwell2 (`GM200+`), enable `NV_PFB_PRI_MMU_CTRL[11]` (`0x800`,
+        // `USE_PDB_BIG_PAGE_SIZE`) so per-VAS big page size comes from `RAMIN+0x200[11]`
+        // (`0 = 128 KiB` for BAR1 here, `1 = 64 KiB` for RM/GL VA spaces).
+        if (mmu_ctrl & 0x800) == 0 {
+            wr32(pci, REG_PFB_PRI_MMU_CTRL, mmu_ctrl | 0x800);
+            mmu_ctrl = rd32(pci, REG_PFB_PRI_MMU_CTRL);
+        }
         let use_pdb_big_page_size = (mmu_ctrl & 0x800) != 0;
         let big_page_shift: u32 = if !use_pdb_big_page_size && (mmu_ctrl & 1) != 0 {
             16
@@ -416,6 +419,85 @@ unsafe fn setup_maxwell_bar1(
         rt.bar1_inst_phys = inst_phys;
         rt.bar1_pdb_phys = pdb_phys;
         *bar1_identity_bytes = mapped;
+    }
+}
+
+/// BAR1 virtual base reserved for Maxwell2 (`GM200`) PFIFO USERD (`240 MiB`, 2 MiB window).
+pub(crate) const MAXWELL_USERD_BAR1_VA: u64 = 0x0f00_0000;
+
+/// Remaps `[MAXWELL_USERD_BAR1_VA .. MAXWELL_USERD_BAR1_VA + bytes)` inside the active
+/// Maxwell BAR1 identity page tables (`setup_maxwell_bar1`) to `userd_vram_phys` and
+/// invalidates the BAR1 MMU TLB. Returns `Some(MAXWELL_USERD_BAR1_VA)` on success.
+#[inline(never)]
+pub(crate) fn map_maxwell_bar1_userd(
+    pci: *mut c_void,
+    vram_bytes: u64,
+    userd_vram_phys: u64,
+    bytes: u64,
+) -> Option<u64> {
+    if pci.is_null() || vram_bytes < 0x2000_0000 || bytes == 0 || bytes > 0x0040_0000 {
+        return None;
+    }
+    unsafe {
+        let mmu_ctrl = rd32(pci, REG_PFB_PRI_MMU_CTRL);
+        if (mmu_ctrl >> 20) == 0xbad || mmu_ctrl == u32::MAX {
+            return None;
+        }
+        let use_pdb = (mmu_ctrl & 0x800) != 0;
+        let big_page_shift: u32 = if !use_pdb && (mmu_ctrl & 1) != 0 { 16 } else { 17 };
+        let page_bytes = 1u64 << big_page_shift;
+        if (userd_vram_phys & (page_bytes - 1)) != 0 || (bytes & (page_bytes - 1)) != 0 {
+            return None;
+        }
+        let pde_span: u64 = 128 * 1024 * 1024;
+        let base = (vram_bytes & !0x000f_ffff).saturating_sub(0x0010_0000);
+        let pdb_phys = base + 0x1000;
+        let pt_base = base + 0x4000;
+        let pde_idx = MAXWELL_USERD_BAR1_VA / pde_span;
+        let first_entry = (MAXWELL_USERD_BAR1_VA % pde_span) / page_bytes;
+        let count = bytes / page_bytes;
+        let pt_phys = pt_base + pde_idx * 0x4000;
+
+        let saved_win = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let mut cur_win = u32::MAX;
+        let mut i = 0u64;
+        while i < count {
+            let pa = userd_vram_phys + i * page_bytes;
+            let pte = v1_pte_vidmem(pa, true);
+            let addr = pt_phys + (first_entry + i) * 8;
+            let win = (addr >> 16) as u32;
+            if win != cur_win {
+                wr32(pci, REG_PBUS_BAR0_WINDOW, win);
+                let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+                cur_win = win;
+            }
+            let off = REG_PRAMIN_BASE + ((addr & 0xffff) as u32);
+            wr32(pci, off, pte[0]);
+            wr32(pci, off + 4, pte[1]);
+            i += 1;
+        }
+        wr32(pci, REG_PBUS_BAR0_WINDOW, saved_win);
+        let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+
+        // Flush FB and invalidate BAR1 PDB TLB.
+        wr32(pci, 0x0007_0000, 1);
+        for _ in 0..10_000 {
+            if (rd32(pci, 0x0007_0000) & 1) == 0 {
+                break;
+            }
+        }
+        wr32(
+            pci,
+            REG_PFB_PRI_MMU_INVALIDATE_PDB,
+            mmu_invalidate_pdb_vidmem(pdb_phys),
+        );
+        wr32(pci, REG_PFB_PRI_MMU_INVALIDATE, MMU_INVALIDATE_BAR1);
+        for _ in 0..10_000 {
+            if (rd32(pci, REG_PFB_PRI_MMU_CTRL) & MMU_CTRL_INVALIDATE_DONE) != 0 {
+                break;
+            }
+        }
+        Some(MAXWELL_USERD_BAR1_VA)
     }
 }
 
@@ -1031,6 +1113,19 @@ pub(crate) unsafe fn bar1_identity_window(gpu_id: u32) -> Option<u64> {
     }
 }
 
+/// Returns the 1:1 Maxwell BAR1 identity window extent (bytes from VRAM 0) bound by EVO runtime.
+#[inline]
+pub(crate) unsafe fn bar1_identity_bytes(gpu_id: u32) -> u64 {
+    unsafe {
+        match slot_for_gpu_mut(gpu_id) {
+            Some(slot) if slot.rt.active && slot.rt.gpu_id == gpu_id && slot.rt.bar1_bound => {
+                slot.bar1_identity_bytes
+            }
+            _ => 0,
+        }
+    }
+}
+
 /// Returns true if `gpu_id` has an active EVO pre-GSP topology or hardware runtime slot.
 #[inline]
 pub(crate) unsafe fn has_gpu(gpu_id: u32) -> bool {
@@ -1105,7 +1200,6 @@ pub(crate) unsafe fn unregister_disp_object(h_client: u32, h_object: u32) -> boo
         removed
     }
 }
-
 /// Registers a VRAM (`0x0040`/`0`) or DMA-coherent sysmem (`0x003e`) surface in EVO runtime.
 #[inline(never)]
 pub(crate) unsafe fn register_mem(

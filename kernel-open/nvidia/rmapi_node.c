@@ -655,6 +655,7 @@ struct nv_rs_rmapi_gpu_node {
     char bdf[32];
     bool live;
     bool pascal_userd_gpu;
+    bool maxwell_userd_gpu;
     bool userd_runtime_live;
     bool userd_pm_lost;
     bool dyn_bar1_runtime_live;
@@ -7628,7 +7629,8 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
 
     if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
         !length || length > 0x200 - (offset & 0x1ff) ||
-        (offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE)
+        ((offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE &&
+         (offset & PAGE_MASK) != 0x0f000000ULL + (u64)block * PAGE_SIZE))
         return status;
     target = fget(descriptor);
     if (!target)
@@ -8189,7 +8191,7 @@ void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
             continue;
         if (verified_pm_resume)
             node->dyn_bar1_pm_lost = false;
-        if (!node->pascal_userd_gpu)
+        if (!node->pascal_userd_gpu && !node->maxwell_userd_gpu)
             continue;
         if (verified_pm_resume)
             node->userd_pm_lost = false;
@@ -10511,6 +10513,9 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134;
+        /* GM200 maps BAR1 USERD at 0x0f000000 inside evo_display's BAR1 page tables
+         * without taking over the 240 MiB identity window. */
+        node->maxwell_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x120;
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;
         node->dyn_bar1_runtime_live = false;

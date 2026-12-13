@@ -52,8 +52,11 @@ pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
+pub const CLASS_3D_MAXWELL_A: u32 = 0xb097;
+pub const CLASS_3D_MAXWELL_B: u32 = 0xb197;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+pub const CLASS_I2M: u32 = 0xa140;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
 pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
@@ -82,7 +85,11 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || class == CLASS_3D_VOLTA || class == CLASS_TWOD
+    is_compute_class(class)
+        || matches!(
+            class,
+            CLASS_3D_MAXWELL_A | CLASS_3D_MAXWELL_B | CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M
+        )
 }
 
 #[inline]
@@ -716,6 +723,18 @@ pub trait Engine {
     /// GPU's RM-managed default VA space. Defaults to `self.dummy_page(gpu)` for offline mocks.
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
         self.dummy_page(gpu)
+    }
+
+    /// Allocates a dedicated hardware root page directory for a non-externally-owned
+    /// `FERMI_VASPACE_A` (`0x90f1`) VA space on live pre-GSP GPUs (`None` on mocks/GSP).
+    fn alloc_vaspace_page_dir(&mut self, _gpu: u32) -> Option<u64> {
+        None
+    }
+
+    /// Returns `true` for Maxwell MMU v1 GPUs (`GM107`..`GM206`) whose instance blocks use
+    /// `_nv040836rm` (no `PDB_VER2` bit, no Volta SCG subcontext table).
+    fn uses_mmu_v1(&self, _gpu: u32) -> bool {
+        false
     }
 
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
@@ -2214,21 +2233,22 @@ impl<A: RmAlloc> Table<A> {
         {
             if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
                 let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
-                    match engine.pascal_userd_slot(request.gpu, id) {
-                        Ok(Some(slot)) => {
-                            pascal_bar1_userd = true;
-                            slot
+                let (base, userd) =
+                    if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                        match engine.pascal_userd_slot(request.gpu, id) {
+                            Ok(Some(slot)) => {
+                                pascal_bar1_userd = true;
+                                slot
+                            }
+                            Ok(None) => (slot_off, slot_off),
+                            Err(error) => {
+                                cleanup_rm_group(self, engine);
+                                return error;
+                            }
                         }
-                        Ok(None) => (slot_off, slot_off),
-                        Err(error) => {
-                            cleanup_rm_group(self, engine);
-                            return error;
-                        }
-                    }
-                } else {
-                    (slot_off, slot_off)
-                };
+                    } else {
+                        (slot_off, slot_off)
+                    };
                 (base, userd, Aperture::Video, 0, 0, None)
             } else {
                 cleanup_rm_group(self, engine);
@@ -2497,62 +2517,67 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<usize>, NvStatus> {
         let gpu = physical.gpu;
         let instance = physical.instance;
-        let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
+        let group = physical.group;
+        let mmu_v1 = engine.uses_mmu_v1(gpu);
+        let base = if mmu_v1 {
+            PdbWords::new_v1(&physical.directory)
+        } else {
+            PdbWords::new(&physical.directory, physical.space.space.fault_capable)
+        };
         let mut system_roots = DynVec::new();
         if physical.directory.sysmem && !system_roots.try_push(physical.directory.address) {
             return Err(status::NO_MEMORY);
         }
-        // `_nv019335rm` -> `_nv040832rm`.
+        // `_nv019335rm` -> `_nv040832rm` (or `_nv040836rm` on Maxwell MMU v1).
         let result = engine.instance_begin(gpu, instance, Phase::Directory);
         if result != status::OK {
             return Err(result);
         }
-        let shares = &self.shares;
-        let group = physical.group;
-        let dummy = engine.dummy_page(gpu);
-        let mut space_of = |veid: u32| {
-            if physical.legacy {
-                return Ok((veid < LEGACY_SUBCONTEXTS).then_some(base));
-            }
-            if veid == physical.veid {
-                return Ok(Some(base));
-            }
-            if physical.subcontexts >> veid & 1 == 0 {
-                // The zombie-subcontext workaround: VEID 0 points at the dummy page
-                // while no context share holds it.
-                return Ok(dummy.filter(|_| veid == 0).map(image::dummy_words));
-            }
-            // Another context share of the group, in its own address space. (Not in
-            // the executed cases.)
-            let space = shares
-                .iter()
-                .flatten()
-                .find(|share| {
-                    share.client == physical.client
-                        && share.group == group.handle
-                        && share.veid == veid
-                })
-                .and_then(|share| resolver.space(physical.client, share.space).ok());
-            let Some(SpaceInfo {
-                directory: Some(directory),
-                space,
-                ..
-            }) = space
-            else {
-                return Ok(None);
-            };
-            if directory.sysmem
-                && !system_roots.contains(&directory.address)
-                && !system_roots.try_push(directory.address)
-            {
-                return Err(status::NO_MEMORY);
-            }
-            Ok(Some(PdbWords::new(&directory, space.fault_capable)))
-        };
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
-        if result == status::OK {
+        if result == status::OK && !mmu_v1 {
+            let shares = &self.shares;
+            let dummy = engine.dummy_page(gpu);
+            let mut space_of = |veid: u32| {
+                if physical.legacy {
+                    return Ok((veid < LEGACY_SUBCONTEXTS).then_some(base));
+                }
+                if veid == physical.veid {
+                    return Ok(Some(base));
+                }
+                if physical.subcontexts >> veid & 1 == 0 {
+                    // The zombie-subcontext workaround: VEID 0 points at the dummy page
+                    // while no context share holds it.
+                    return Ok(dummy.filter(|_| veid == 0).map(image::dummy_words));
+                }
+                // Another context share of the group, in its own address space. (Not in
+                // the executed cases.)
+                let space = shares
+                    .iter()
+                    .flatten()
+                    .find(|share| {
+                        share.client == physical.client
+                            && share.group == group.handle
+                            && share.veid == veid
+                    })
+                    .and_then(|share| resolver.space(physical.client, share.space).ok());
+                let Some(SpaceInfo {
+                    directory: Some(directory),
+                    space,
+                    ..
+                }) = space
+                else {
+                    return Ok(None);
+                };
+                if directory.sysmem
+                    && !system_roots.contains(&directory.address)
+                    && !system_roots.try_push(directory.address)
+                {
+                    return Err(status::NO_MEMORY);
+                }
+                Ok(Some(PdbWords::new(&directory, space.fault_capable)))
+            };
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }

@@ -78,6 +78,19 @@ impl PdbWords {
             hi: (directory.address >> 32) as u32,
         }
     }
+
+    /// `gmmuInstBlkInitPdb_GM20X` (`_nv040836rm`): Maxwell MMU v1 page directory with
+    /// 64 KiB per-VAS big pages (`PDB_BIG_PAGE_64K`), no `PDB_VER2` bit, no fault-replay bits.
+    pub fn new_v1(directory: &PageDir) -> Self {
+        let mut lo = (directory.address as u32 & !0xfff) | PDB_BIG_PAGE_64K;
+        if directory.sysmem {
+            lo |= PDB_TARGET_SYS_COHERENT | PDB_VOLATILE;
+        }
+        Self {
+            lo,
+            hi: ((directory.address >> 32) as u32) & 0xff,
+        }
+    }
 }
 
 /// The base words in the original's order (`kgmmuInstBlkInit_IMPL`): the address limit

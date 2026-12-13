@@ -4008,6 +4008,11 @@ fn fb_info_index_val(
 ) -> Result<u32, NvStatus> {
     let val = match idx {
         0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
+        // `NV2080_CTRL_FB_INFO_INDEX_PSEUDO_CHANNEL_MODE` (0 = disabled on Maxwell GDDR5).
+        0x24 => match topology {
+            Some(t) if t.ram_type == 0x08 => 0,
+            _ => return Err(status::INVALID_ARGUMENT),
+        },
         0x4 | 0x19 => match topology {
             Some(t) => t.fbp_count,
             None => return Err(status::NOT_SUPPORTED),
@@ -8010,9 +8015,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.gpus.accessible(gpu_id, scope.caller) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
+        let is_maxwell = self
+            .gpus
+            .facts(gpu_id)
+            .is_some_and(|f| matches!(f.arch()[0], 0x110 | 0x120));
         let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
+        let maxwell_default_bounds =
+            is_maxwell && va_start == 0 && va_limit == 0 && (va_size == 0 || va_size == (1u64 << 40));
         let va_plain = flags == 0 && no_bounds;
-        let default_geometry = no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
+        let default_geometry = (no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0)
+            || (maxwell_default_bounds
+                && flags & !(DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS | DEVICE_FLAG_VASPACE_SIZE | 0x1000) == 0);
         let (default_space_id, default_pdb, default_va_geometry) =
             if share != 0 && share != object.client {
                 self.classes
@@ -8132,6 +8145,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             self.classes.alloc_space_id()
         };
+        let directory = match space {
+            Constructed::New(va) if !va.externally_owned => self
+                .engine
+                .alloc_vaspace_page_dir(device.gpu_id)
+                .map(|address| PageDir {
+                    address,
+                    entries: 0,
+                    sysmem: false,
+                }),
+            _ => None,
+        };
         let Some(slot) = self.classes.spaces.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
@@ -8140,7 +8164,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             handle: object.handle,
             space_id,
             space,
-            directory: None,
+            directory,
         });
         let result = self.child(object, Kind::VaSpace);
         if result != status::OK {
@@ -8711,7 +8735,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| f.uses_gsp_rm() || f.is_gsp_rm());
-        if is_gsp_rm
+        let is_maxwell = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| matches!(f.arch()[0], 0x110 | 0x120));
+        let reserve_kernel_ctx_va = is_gsp_rm || is_maxwell;
+        if reserve_kernel_ctx_va
             && !space.externally_owned
             && !is_guard_page_reservation
             && space.start >= KERNEL_CTX_VA_START
@@ -8739,7 +8768,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
-        let kernel_ctx_reserved = if is_gsp_rm && !space.externally_owned {
+        let kernel_ctx_reserved = if reserve_kernel_ctx_va && !space.externally_owned {
             Some(memory::Extent {
                 base: KERNEL_CTX_VA_START,
                 last: if is_guard_page_reservation {
@@ -10491,8 +10520,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COMPUTE_MAXWELL_B
             | channel::CLASS_COMPUTE_PASCAL_A
             | channel::CLASS_COMPUTE_PASCAL_B
+            | channel::CLASS_3D_MAXWELL_A
+            | channel::CLASS_3D_MAXWELL_B
             | channel::CLASS_3D_VOLTA
             | channel::CLASS_TWOD
+            | channel::CLASS_I2M
             | channel::CLASS_COPY
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A
@@ -12266,8 +12298,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
-            CMD_GR_INFO => match &gpu.gr_fs {
+            ctrl_ext7::CMD_DEV_1104 | CMD_GR_INFO => match &gpu.gr_fs {
                 Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
+                None => status::NOT_SUPPORTED,
+            },
+            ctrl_ext3::CMD_DEV_GR_1110 if !gpu.is_gv100() => match &gpu.gr_fs {
+                Some(fs) => {
+                    let count = get(params, 0) as usize;
+                    let max = crate::rmapi::abi::gr_info_max_size();
+                    if count == 0 || count > max || params.len() < 4 + count * 8 {
+                        status::INVALID_ARGUMENT
+                    } else {
+                        let (chunks, _) = params[4..4 + count * 8].as_chunks_mut::<8>();
+                        fill_gr_info(gpu.arch(), fs, chunks)
+                    }
+                }
                 None => status::NOT_SUPPORTED,
             },
             // On GV100 the live engine is published after GR load and a successful golden save.
@@ -12283,6 +12328,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::le::idx::copy(table, &GV100_GR_CAPS);
                 status::OK
             }
+            ctrl_ext3::CMD_DEV_GR_1102 => match &gpu.gr_fs {
+                Some(_) => {
+                    let caps = match gpu.arch() {
+                        [0x110 | 0x120, _, _] => &GM107_GR_CAPS,
+                        _ => &GV100_GR_CAPS,
+                    };
+                    let Some(table) = legacy_caps_table(params, self.nested, caps.len()) else {
+                        return status::INVALID_ARGUMENT;
+                    };
+                    crate::le::idx::copy(table, caps);
+                    status::OK
+                }
+                None => status::NOT_SUPPORTED,
+            },
             ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 if gpu.is_gv100() => {
                 // Device V2 (_nv022236rm) skips the copy if a prior subdevice supplied the table.
                 // Subdevice V2 (_nv058160rm) requires static info even in that case.
@@ -12295,14 +12354,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gr_caps_v2(&GV100_GR_CAPS, params)
                 }
             }
-            CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(
-                    match gpu.arch() {
-                        [0x110, 7, _] => &GM107_GR_CAPS,
-                        _ => &GV100_GR_CAPS,
-                    },
-                    params,
-                ),
+            ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 => match &gpu.gr_fs {
+                Some(_) => {
+                    if method.id == ctrl_ext5::CMD_DEV_GR_CAPS_V2 && params[0x28] != 0 {
+                        status::OK
+                    } else {
+                        gr_caps_v2(
+                            match gpu.arch() {
+                                [0x110 | 0x120, _, _] => &GM107_GR_CAPS,
+                                _ => &GV100_GR_CAPS,
+                            },
+                            params,
+                        )
+                    }
+                }
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
@@ -12339,6 +12404,79 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(table) => ctrl_ext5::fifo_caps_v2(table),
                 None => status::INVALID_ARGUMENT,
             },
+            // 0x00801707 `NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES` (`_nv022186rm` ->
+            // `_nv032909rm`, 12 bytes: `+0 engineId`, `+4 alignment`, `+8 size`).
+            ctrl_ext5::CMD_DEV_FIFO17_1707 => {
+                if params.len() < 12 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let raw_id = get(params, 0);
+                if raw_id == 0xffff_ffff {
+                    return status::INVALID_ARGUMENT;
+                }
+                if !self.engine.present(entry.gpu_id) {
+                    return if raw_id == 0 {
+                        status::INVALID_ADDRESS
+                    } else {
+                        status::NOT_SUPPORTED
+                    };
+                }
+                let zero = core::hint::black_box(0u64);
+                let mut buffers = [channel::ContextBuffer {
+                    size: zero,
+                    alignment: zero,
+                }; channel::CONTEXT_BUFFERS];
+                let count = match self.engine.gr_context_buffers(entry.gpu_id, 0, &mut buffers) {
+                    Ok(c) => c.min(channel::CONTEXT_BUFFERS),
+                    Err(st) => return st,
+                };
+                let engine_id = raw_id & 0x1f;
+                let buf = match engine_id {
+                    0x0 if count > 0 => Some(buffers[0]),
+                    0x8 if count > 1 => Some(buffers[1]),
+                    0x9 if count > 2 && buffers[2].size != 0 => Some(buffers[2]),
+                    0xa if count > 3 && buffers[3].size != 0 => Some(buffers[3]),
+                    0x1..=0x7 => return status::NOT_SUPPORTED,
+                    0x0..=0x19 => return status::NOT_SUPPORTED,
+                    _ => return status::INVALID_ARGUMENT,
+                };
+                let Some(b) = buf else {
+                    return status::NOT_SUPPORTED;
+                };
+                let align = if b.alignment != 0 {
+                    b.alignment as u32
+                } else {
+                    0x1000
+                };
+                put(params, 4, align);
+                put(params, 8, b.size as u32);
+                status::OK
+            }
+            // 0x20801208 `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` (`_nv058155rm` -> `_nv057917rm`,
+            // 24 bytes: `+0 hClient`, `+4 hChannel`, `+8 vMemPtr`, `+16 zcullMode`).
+            ctrl_ext6::CMD_GR_1208 => {
+                if params.len() < 24 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if !self.engine.present(entry.gpu_id) {
+                    return status::NOT_SUPPORTED;
+                }
+                let h_client = {
+                    let c = get(params, 0);
+                    if c == 0 { object.client } else { c }
+                };
+                let h_chan = get(params, 4);
+                let zcull_mode = get(params, 16);
+                if zcull_mode > 3 {
+                    return status::INVALID_ARGUMENT;
+                }
+                let valid = self.classes.is_channel(h_client, h_chan)
+                    || self.classes.channels.group(h_client, h_chan).is_some();
+                if !valid {
+                    return status::INVALID_OBJECT_HANDLE;
+                }
+                status::OK
+            }
             // 0x801308 `_nv022261rm` [A]: stores ZBC reference mode (< 4) at Device+0x1dc.
             CMD_FB_SET_ZBC_REFERENCED => {
                 if get(params, 0) < 4 {
@@ -12477,18 +12615,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 None => status::NOT_SUPPORTED,
             },
-            ctrl_ext5::CMD_DEV_GR_CAPS_V2 => {
-                if params.len() < 20 {
-                    return status::INVALID_PARAM_STRUCT;
-                }
-                params[0] = 0x61;
-                params[1] = 0x32;
-                params[6] = 0x2e;
-                params[7] = 0x36;
-                params[11] = 0x71;
-                params[16] = 0x75;
-                status::OK
-            }
             0x80_1c01 => {
                 // `_nv012973rm` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS`, 24 B): requires
                 // `capsTblSize == NV0080_CTRL_NVDEC_CAPS_TBL_SIZE (8)` and non-null `capsTbl`,

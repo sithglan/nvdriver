@@ -425,7 +425,7 @@ fn sync_live_pstate_low_power(node: &mut Node) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
     unsafe {
-        (*ptr::addr_of!(LIVE_ENGINES))
+        let live = (*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .map_or(0, |e| {
                 if e.bar1_identity_base == 0 {
@@ -435,7 +435,12 @@ pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
                 } else {
                     e.bar1_identity_bytes
                 }
-            })
+            });
+        if live != 0 {
+            live
+        } else {
+            crate::evo_display::bar1_identity_bytes(gpu_id)
+        }
     }
 }
 
@@ -578,7 +583,7 @@ pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
     unsafe {
         (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
-            .is_some_and(|engine| engine.has_pascal_userd_bar1())
+            .is_some_and(|engine| engine.has_pascal_bar1_takeover())
     }
 }
 
@@ -2713,8 +2718,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
+    extra_ctx_sizes: [u64; 3],
     vram_bytes: u64,
     vram_probed: bool,
+    golden: Option<&nv_rs_core::gpu::gr_golden::GoldenRegions<'_>>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2748,6 +2755,31 @@ pub(crate) unsafe fn activate_legacy_runtime(
             total_vram,
             vram_probed,
         )?;
+        if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            if extra_ctx_sizes[0] != 0 {
+                engine.gr_ctx_sizes[1] = nv_rs_core::rmapi::channel::ContextBuffer {
+                    size: extra_ctx_sizes[0],
+                    alignment: 0x1000,
+                };
+            }
+            if extra_ctx_sizes[1] != 0 {
+                engine.gr_ctx_sizes[2] = nv_rs_core::rmapi::channel::ContextBuffer {
+                    size: extra_ctx_sizes[1],
+                    alignment: 0x1000,
+                };
+                engine.gr_ctx_count = engine.gr_ctx_count.max(3);
+            }
+            if extra_ctx_sizes[2] != 0 {
+                engine.gr_ctx_sizes[3] = nv_rs_core::rmapi::channel::ContextBuffer {
+                    size: extra_ctx_sizes[2],
+                    alignment: 0x1000,
+                };
+                engine.gr_ctx_count = engine.gr_ctx_count.max(4);
+            }
+            if let Some(regions) = golden {
+                let _ = engine.init_maxwell_golden_ctx(regions);
+            }
+        }
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
@@ -2959,6 +2991,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             total_vram,
             legacy_bar1_size,
         );
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+            if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+                let _ = engine.init_maxwell_userd_bar1(total_vram);
+            }
+        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
