@@ -888,20 +888,24 @@ struct IrqTopIo(*mut c_void);
 
 impl RegisterIo for IrqTopIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.0.is_null() {
+            return Err(status::INVALID_STATE);
+        }
         let mut val = 0u32;
-        if !self.0.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val);
-            }
+        let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val) };
+        if rc != 0 || val == u32::MAX {
+            return Err(status::INVALID_STATE);
         }
         Ok(val)
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_write32_irq(self.0, u64::from(offset), value);
-            }
+        if self.0.is_null() {
+            return Err(status::INVALID_STATE);
+        }
+        let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) };
+        if rc != 0 {
+            return Err(status::INVALID_STATE);
         }
         Ok(())
     }
@@ -913,18 +917,23 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
             return -22;
         }
         let irq = &*ctx.cast::<LiveIrqContext>();
-        irq.armed.store(false, Ordering::SeqCst);
         let pci = irq.pci.load(Ordering::Acquire);
-        if !pci.is_null() {
-            let mut irq_io = IrqTopIo(pci);
-            if irq.is_maxwell.load(Ordering::Acquire) {
-                let _ = irq_io.write32(PMC_INTR_EN_0, 0);
-                let _ = irq_io.write32(0x640, 0);
-                let _ = irq_io.read32(PMC_INTR_EN_0);
-            } else {
-                let _ = StormGuardedServicer::mask_all(&mut irq_io);
-            }
+        if pci.is_null() {
+            irq.armed.store(false, Ordering::SeqCst);
+            return -5;
         }
+        let mut irq_io = IrqTopIo(pci);
+        let masked = if irq.is_maxwell.load(Ordering::Acquire) {
+            irq_io.write32(PMC_INTR_EN_0, 0).is_ok()
+                && irq_io.write32(0x640, 0).is_ok()
+                && irq_io.read32(PMC_INTR_EN_0).is_ok()
+        } else {
+            StormGuardedServicer::mask_all(&mut irq_io).is_ok()
+        };
+        if !masked {
+            return -5;
+        }
+        irq.armed.store(false, Ordering::SeqCst);
         0
     }
 }
@@ -942,16 +951,23 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         let mut irq_io = IrqTopIo(pci);
         if irq.is_maxwell.load(Ordering::Acquire) {
             let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
-            let _ = irq_io.write32(0x640, mask);
-            let _ = irq_io.write32(0x644, 0);
-            let _ = irq_io.write32(0x648, 0);
-            let rem = irq_io.read32(PMC_INTR_0).unwrap_or(u32::MAX) & mask;
+            if irq_io.write32(0x640, mask).is_err()
+                || irq_io.write32(0x644, 0).is_err()
+                || irq_io.write32(0x648, 0).is_err()
+            {
+                return -5;
+            }
+            let Ok(raw_intr) = irq_io.read32(PMC_INTR_0) else {
+                return -5;
+            };
+            let rem = raw_intr & mask;
             if rem != 0 {
                 nv_rs_bringup_note(pci, NOTE_IRQ_STORM, rem);
                 return -5;
             }
-            let _ = irq_io.write32(XVE_EOI, 0);
-            let _ = irq_io.write32(PMC_INTR_EN_0, 1);
+            if irq_io.write32(XVE_EOI, 0).is_err() || irq_io.write32(PMC_INTR_EN_0, 1).is_err() {
+                return -5;
+            }
             irq.armed.store(true, Ordering::SeqCst);
             return 0;
         }
@@ -960,8 +976,11 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         if active == 0 || stuck != 0 {
             return -5;
         }
-        let _ = irq_io.write32(XVE_EOI, 0);
-        let _ = irq_io.write32(PMC_INTR_EN_SET_0, active);
+        if irq_io.write32(XVE_EOI, 0).is_err()
+            || irq_io.write32(PMC_INTR_EN_SET_0, active).is_err()
+        {
+            return -5;
+        }
         irq.armed.store(true, Ordering::SeqCst);
         0
     }
@@ -2318,13 +2337,16 @@ impl LiveEngine {
         if !self.irq_handle.is_null() {
             let handle = self.irq_handle;
             let owned = self.irq_owned;
-            self.irq_handle = core::ptr::null_mut();
-            self.irq_owned = false;
-            unsafe {
-                let _ = nv_rs_irq_quiesce(handle);
+            let rc = unsafe {
                 if owned {
-                    let _ = nv_rs_irq_close(handle);
+                    nv_rs_irq_close(handle)
+                } else {
+                    nv_rs_irq_quiesce(handle)
                 }
+            };
+            if rc == 0 {
+                self.irq_handle = core::ptr::null_mut();
+                self.irq_owned = false;
             }
         }
         if let Some(irq_ctx) = self.live_irq_ctx() {
@@ -2333,15 +2355,18 @@ impl LiveEngine {
             irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
         }
         if self.irq_armed && !self.pci.is_null() {
-            if self.arch_mode.is_maxwell() {
-                self.wr32(u64::from(PMC_INTR_EN_0), 0);
-                self.wr32(0x640, 0);
-                let _ = self.rd32(u64::from(PMC_INTR_EN_0));
+            let mut irq_io = IrqTopIo(self.pci);
+            let masked = if self.arch_mode.is_maxwell() {
+                irq_io.write32(PMC_INTR_EN_0, 0).is_ok()
+                    && irq_io.write32(0x640, 0).is_ok()
+                    && irq_io.read32(PMC_INTR_EN_0).is_ok()
             } else {
-                let _ = StormGuardedServicer::mask_all(self);
+                StormGuardedServicer::mask_all(&mut irq_io).is_ok()
+            };
+            if masked {
+                self.irq_armed = false;
             }
         }
-        self.irq_armed = false;
     }
 
     /// Rebuilds the storm-guarded PGRAPH servicer state while the Linux IRQ line is
@@ -2998,7 +3023,10 @@ impl LiveEngine {
             }
             return st;
         }
-        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        self.on_root_invalidation_confirmed(
+            &[pde3, extra_tlb_pde3],
+            PdRetirement::AbandonedOnly,
+        );
         self.release_empty_pte_restore_capacity();
         status::OK
     }
@@ -3360,7 +3388,7 @@ impl LiveEngine {
                         );
                     }
                 }
-                self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
                 return;
             }
         }
@@ -3382,7 +3410,7 @@ impl LiveEngine {
             );
         }
         if invalidated {
-            self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         }
     }
 
@@ -3572,7 +3600,7 @@ impl LiveEngine {
             let mut promoted = 0usize;
             if can_reclaim {
                 any_full_invalidation = true;
-                promoted = self.on_full_invalidation_confirmed(retirement);
+                promoted = self.on_root_invalidation_confirmed(&[target_pde3], retirement);
                 total_promoted = total_promoted.saturating_add(promoted);
             }
             if io_failed
@@ -3929,10 +3957,10 @@ impl LiveEngine {
             // closed if it cannot confirm invalidation.
             self.record_pending_unmap_invalidation(pde3);
         } else {
-            // Bus flush + ALL_VA | ALL_PDB TLB invalidation succeeded: clear prior invalidation
-            // debt without clearing `last_map_unconfirmed` (a failed PTE restore requires RM to
+            // Bus flush + TLB invalidation succeeded: clear prior invalidation debt for this
+            // root without clearing `last_map_unconfirmed` (a failed PTE restore requires RM to
             // keep its pending backing record and unmap the range separately).
-            let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            let _ = self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         }
         if !restore_ok || !inv_ok {
             self.last_map_unconfirmed = true;
@@ -4430,7 +4458,7 @@ impl LiveEngine {
             self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
             return st;
         }
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        let _ = self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         self.release_empty_pte_restore_capacity();
         status::OK
     }
@@ -4638,33 +4666,101 @@ impl LiveEngine {
     }
 
     #[inline(never)]
+    fn on_root_invalidation_confirmed(
+        &mut self,
+        roots: &[u64],
+        retirement: PdRetirement,
+    ) -> usize {
+        if self.arch_mode.is_maxwell() {
+            self.on_invalidation_confirmed(Some(roots), retirement)
+        } else {
+            self.on_invalidation_confirmed(None, retirement)
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(never)]
     fn on_full_invalidation_confirmed(&mut self, retirement: PdRetirement) -> usize {
-        self.failed_pte_restores
-            .retain_unordered(|restore| restore.state != PteRecoveryState::AwaitingInvalidation);
-        self.pending_unmap_invalidation = false;
-        self.pending_unmap_invalidation_pdb = 0;
-        self.pending_unmap_invalidation_pdbs.clear_len();
-        self.pending_unmap_invalidation_overflow = false;
+        self.on_invalidation_confirmed(None, retirement)
+    }
+
+    #[inline(never)]
+    fn on_invalidation_confirmed(
+        &mut self,
+        targeted_roots: Option<&[u64]>,
+        retirement: PdRetirement,
+    ) -> usize {
+        let covers = |pdb: u64| -> bool {
+            match targeted_roots {
+                None => true,
+                Some(roots) => pdb != 0 && roots.contains(&pdb),
+            }
+        };
+        let prev_restores = self.failed_pte_restores.len();
+        self.failed_pte_restores.retain_unordered(|restore| {
+            !(restore.state == PteRecoveryState::AwaitingInvalidation && covers(restore.pdb))
+        });
+        let mut cleared_target = self.failed_pte_restores.len() < prev_restores;
+        if targeted_roots.is_none() {
+            if self.pending_unmap_invalidation {
+                cleared_target = true;
+            }
+            self.pending_unmap_invalidation = false;
+            self.pending_unmap_invalidation_pdb = 0;
+            self.pending_unmap_invalidation_pdbs.clear_len();
+            self.pending_unmap_invalidation_overflow = false;
+        } else if !self.pending_unmap_invalidation_overflow {
+            if self.pending_unmap_invalidation_pdb != 0
+                && covers(self.pending_unmap_invalidation_pdb)
+            {
+                self.pending_unmap_invalidation_pdb = 0;
+                cleared_target = true;
+            }
+            let prev_pdbs = self.pending_unmap_invalidation_pdbs.len();
+            self.pending_unmap_invalidation_pdbs
+                .retain_unordered(|pdb| !covers(*pdb));
+            if self.pending_unmap_invalidation_pdbs.len() < prev_pdbs {
+                cleared_target = true;
+            }
+            if self.pending_unmap_invalidation_pdb == 0 {
+                if let Some(next_pdb) = self.pending_unmap_invalidation_pdbs.pop() {
+                    self.pending_unmap_invalidation_pdb = next_pdb;
+                }
+            }
+            self.pending_unmap_invalidation = self.pending_unmap_invalidation_pdb != 0
+                || !self.pending_unmap_invalidation_pdbs.is_empty();
+        }
         // Any abandoned PD migration already had all its VA-space channels retired; a confirmed
-        // checked bus flush + `ALL_VA | ALL_PDB` TLB invalidation retires it cleanly.
+        // checked bus flush + covering TLB invalidation retires it cleanly.
         let retire_all_roots = matches!(retirement, PdRetirement::Quiesced { dest_restored: true });
-        self.unresolved_pd_migrations
-            .retain_unordered(|m| !retire_all_roots && !m.abandoned);
+        let prev_migs = self.unresolved_pd_migrations.len();
+        self.unresolved_pd_migrations.retain_unordered(|m| {
+            !((retire_all_roots || m.abandoned)
+                && (covers(m.old.phys) || covers(m.new.phys) || covers(m.recovery_pde3)))
+        });
+        let prev_ext = self.external_pd_roots.len();
         self.external_pd_roots
-            .retain_unordered(|r| !retire_all_roots && !r.abandoned);
+            .retain_unordered(|r| !((retire_all_roots || r.abandoned) && covers(r.root.phys)));
+        if self.unresolved_pd_migrations.len() < prev_migs
+            || self.external_pd_roots.len() < prev_ext
+        {
+            cleared_target = true;
+        }
         let mut promoted = 0usize;
         for entry in self.unresolved_pt_detaches.as_mut_slice() {
-            if entry.sparse_adopt_pending {
+            if entry.sparse_adopt_pending && covers(entry.pde3) {
                 entry.sparse_adopted = true;
                 entry.sparse_adopt_pending = false;
                 promoted = promoted.saturating_add(1);
             }
         }
-        for link in self.prepared_map_links.as_mut_slice() {
-            if link.sparse_adopt_pending {
-                link.sparse_adopted = true;
-                link.sparse_adopt_pending = false;
-                promoted = promoted.saturating_add(1);
+        if covers(self.prepared_map_pdb) {
+            for link in self.prepared_map_links.as_mut_slice() {
+                if link.sparse_adopt_pending {
+                    link.sparse_adopted = true;
+                    link.sparse_adopt_pending = false;
+                    promoted = promoted.saturating_add(1);
+                }
             }
         }
         let len = self.unresolved_pt_detaches.len();
@@ -4673,6 +4769,7 @@ impl LiveEngine {
             let entry = self.unresolved_pt_detaches.as_slice()[idx];
             if !entry.parent_cleared
                 || entry.child_bytes == 0
+                || !covers(entry.pde3)
                 || self.pdb_has_unresolved_migration(entry.pde3)
             {
                 continue;
@@ -4711,7 +4808,14 @@ impl LiveEngine {
                 .retain(|entry| entry.child_bytes != 0);
         }
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
-        crate::uvm_interface_ffi::notify_backing_retirement();
+        if targeted_roots.is_none()
+            || (!self.pending_unmap_invalidation
+                && (cleared_target || promoted > 0 || reclaimed > 0))
+        {
+            crate::uvm_interface_ffi::notify_backing_retirement();
+        }
+        #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+        let _ = cleared_target;
         promoted
     }
 
@@ -4833,7 +4937,7 @@ impl LiveEngine {
                     let flush_ok =
                         self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
                     if flush_ok {
-                        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                        self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
                     } else if mutated_pte {
                         self.record_pending_unmap_invalidation(pde3);
                     }
@@ -4870,7 +4974,10 @@ impl LiveEngine {
                             let flush_ok = self.flush_bus_checked().is_ok()
                                 && self.flush_tlb_checked(pde3).is_ok();
                             if flush_ok {
-                                self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                                self.on_root_invalidation_confirmed(
+                                    &[pde3],
+                                    PdRetirement::AbandonedOnly,
+                                );
                             } else if mutated_pte {
                                 self.record_pending_unmap_invalidation(pde3);
                             }
@@ -4907,8 +5014,8 @@ impl LiveEngine {
             }
             return st;
         }
-        // Checked bus flush and full ALL_VA | ALL_PDB TLB invalidation both succeeded.
-        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        // Checked bus flush and TLB invalidation both succeeded.
+        self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         self.failed_pte_restores
             .retain_unordered(|restore| restore.pdb != pde3 || !(va_base..va_end).contains(&restore.va));
         let mut reclaim_failed = self.pdb_has_unresolved_migration(pde3);
@@ -4959,7 +5066,7 @@ impl LiveEngine {
                             );
                         }
                     }
-                    self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                    self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
                 } else {
                     reclaim_failed = true;
                     for &(pde0_slot, pte4k, pde3_index) in &empty_tables.0.as_slice()[..detached] {
@@ -5209,7 +5316,7 @@ impl LiveEngine {
                         );
                     }
                 }
-                let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                let _ = self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
                 return;
             }
         }
@@ -5232,7 +5339,7 @@ impl LiveEngine {
             );
         }
         if retired {
-            let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            let _ = self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         }
     }
 
@@ -5781,7 +5888,7 @@ impl LiveEngine {
         if let Err(st) = self.flush_tlb_for_root_checked(pdb) {
             return st;
         }
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        let _ = self.on_root_invalidation_confirmed(&[pdb.phys], PdRetirement::AbandonedOnly);
         status::OK
     }
 
@@ -5832,9 +5939,49 @@ impl LiveEngine {
         if root.phys != 0 {
             for _ in 0..3 {
                 if self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok() {
-                    self.on_full_invalidation_confirmed(PdRetirement::Quiesced { dest_restored: true });
+                    self.on_root_invalidation_confirmed(
+                        &[root.phys],
+                        PdRetirement::Quiesced { dest_restored: true },
+                    );
                     self.release_empty_pte_restore_capacity();
                     break;
+                }
+            }
+            if self.arch_mode.is_maxwell() {
+                for _ in 0..64 {
+                    let next_root = self
+                        .unresolved_pd_migrations
+                        .as_slice()
+                        .first()
+                        .map(|m| m.old)
+                        .or_else(|| self.external_pd_roots.as_slice().first().map(|r| r.root))
+                        .or_else(|| {
+                            self.failed_pte_restores
+                                .iter()
+                                .find(|r| r.state == PteRecoveryState::AwaitingInvalidation)
+                                .map(|r| self.tlb_root(r.pdb))
+                        })
+                        .or_else(|| {
+                            (self.pending_unmap_invalidation_pdb != 0)
+                                .then(|| self.tlb_root(self.pending_unmap_invalidation_pdb))
+                        });
+                    let Some(next) = next_root else {
+                        break;
+                    };
+                    if next.phys == 0 || next.phys == root.phys {
+                        break;
+                    }
+                    if self.flush_bus_checked().is_ok()
+                        && self.flush_tlb_for_root_checked(next).is_ok()
+                    {
+                        self.on_root_invalidation_confirmed(
+                            &[next.phys],
+                            PdRetirement::Quiesced { dest_restored: true },
+                        );
+                        self.release_empty_pte_restore_capacity();
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -6111,7 +6258,7 @@ impl LiveEngine {
             self.migrate_pde3_recovery(recovery_pde3, new.phys);
         }
         self.unresolved_pd_migrations.retain_unordered(|m| !m.same_update(&migration));
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        let _ = self.on_root_invalidation_confirmed(&[old.phys, new.phys], PdRetirement::AbandonedOnly);
         status::OK
     }
 
@@ -6133,7 +6280,10 @@ impl LiveEngine {
                 return st;
             }
             self.unresolved_pd_migrations.retain_unordered(|m| *m != migration);
-            self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            self.on_root_invalidation_confirmed(
+                &[migration.old.phys, migration.new.phys],
+                PdRetirement::AbandonedOnly,
+            );
         }
         let st = if old == default {
             status::OK
@@ -8822,7 +8972,28 @@ impl LiveEngine {
                     && self.flush_bus_checked().is_ok()
                     && self.flush_tlb_checked(pending_pdb).is_ok()
                 {
-                    self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                    self.on_root_invalidation_confirmed(
+                        &[pending_pdb],
+                        PdRetirement::AbandonedOnly,
+                    );
+                }
+                if self.arch_mode.is_maxwell() {
+                    for _ in 0..64 {
+                        let next_pdb = self.pending_unmap_invalidation_pdb;
+                        if next_pdb == 0 || next_pdb == pending_pdb {
+                            break;
+                        }
+                        if self.flush_bus_checked().is_ok()
+                            && self.flush_tlb_checked(next_pdb).is_ok()
+                        {
+                            self.on_root_invalidation_confirmed(
+                                &[next_pdb],
+                                PdRetirement::AbandonedOnly,
+                            );
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 let _ = self.retry_abandoned_page_directories();
             }
@@ -11482,11 +11653,16 @@ impl Engine for LiveEngine {
         let tsg_id = header[2] & 0xfff;
         let st = if self.arch_mode.is_legacy_8b_runlist() {
             let tsg_len = (header[1] & 0xff) as u8;
-            let (ts_scale, ts_timeout) = if self.arch_mode.is_maxwell() {
-                (7u8, 0x80u8)
-            } else {
-                (((header[0] >> 16) & 0xf) as u8, ((header[0] >> 24) & 0xff) as u8)
-            };
+            let (req_scale, req_timeout) = (
+                ((header[0] >> 16) & 0xf) as u8,
+                ((header[0] >> 24) & 0xff) as u8,
+            );
+            let (ts_scale, ts_timeout) =
+                if self.arch_mode.is_maxwell() && req_scale == 0 && req_timeout == 0 {
+                    (7u8, 0x80u8)
+                } else {
+                    (req_scale, req_timeout)
+                };
             let words = if self.arch_mode.is_pascal() {
                 let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
                     return status::INVALID_ARGUMENT;

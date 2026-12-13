@@ -2569,6 +2569,8 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     }
     .to_bytes();
     gm200_pmu_write_dmem(guard, dmem_bytes.wrapping_sub(0x30), &args)?;
+    let _ = guard.write(pmu_fbq::MSGQ_HEAD, 0);
+    let _ = guard.write(pmu_fbq::MSGQ_TAIL, 0);
     let _ = guard.write(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL);
     let _ = guard.write(pmu_ls_start::IRQDEST, pmu_ls_start::IRQDEST_VALUE);
     let _ = guard.write(pmu_ls_start::IRQMSET, pmu_ls_start::IRQMSET_VALUE);
@@ -2580,18 +2582,22 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     let _ = guard.write(pmu_ls_start::OS, GM200_PMU_OS_VERSION);
 
     // Wait for PMU INIT message on MSGQ (`0x10a4c8 != 0x10a4cc`).
+    // Ignore the transient mid-init window where DMEM mode has programmed one pointer
+    // (>= 0x100) while the other is still 0.
     let mut got_init = false;
+    let mut head = 0u32;
+    let mut tail = 0u32;
     for _ in 0..200_000 {
-        let head = guard.read(pmu_fbq::MSGQ_HEAD).unwrap_or(0);
-        let tail = guard.read(pmu_fbq::MSGQ_TAIL).unwrap_or(0);
-        if head != tail {
+        head = guard.read(pmu_fbq::MSGQ_HEAD).unwrap_or(0);
+        tail = guard.read(pmu_fbq::MSGQ_TAIL).unwrap_or(0);
+        let fbq_ready = head < 0x100 && tail < pmu_fbq::ELEMENTS && head != tail;
+        let dmem_ready = head >= 0x100 && tail >= 0x100 && head != tail;
+        if fbq_ready || dmem_ready {
             got_init = true;
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    let head = guard.read(pmu_fbq::MSGQ_HEAD).unwrap_or(0);
-    let tail = guard.read(pmu_fbq::MSGQ_TAIL).unwrap_or(0);
     if !got_init {
         return Err(-110);
     }
