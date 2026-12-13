@@ -1279,17 +1279,26 @@ pub unsafe extern "C" fn nv_rs_modeset_dup_user_semsurf(
     dst_handle: u32,
     src_client: u32,
     src_object: u32,
+    out_is_64bit: *mut u8,
 ) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
         crate::rmapi_node::dup_user_semsurf_for_modeset(
-            dst_client, dst_parent, dst_handle, src_client, src_object,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            src_client,
+            src_object,
+            out_is_64bit,
         )
     }
     #[cfg(nv_rs_edu_guest)]
     {
+        if !out_is_64bit.is_null() {
+            unsafe { *out_is_64bit = 0 };
+        }
         let _ = (dst_client, dst_parent, dst_handle, src_client, src_object);
         -19
     }

@@ -465,6 +465,10 @@ pub(crate) fn map_maxwell_bar1_userd(
         let pt_phys = pt_base + pde_idx * 0x4000;
 
         let saved_win = rd32_checked(pci, REG_PBUS_BAR0_WINDOW).ok()?;
+        // Shrink the static 1:1 BAR1 identity extent BEFORE mutating the first USERD PTE so
+        // even a partial write, flush, or TLB invalidation failure cannot expose `[MAXWELL_USERD_BAR1_VA..)`
+        // as an identity-mapped user VRAM window.
+        slot.bar1_identity_bytes = slot.bar1_identity_bytes.min(MAXWELL_USERD_BAR1_VA);
         let mut cur_win = u32::MAX;
         let mut write_ok = true;
         let mut i = 0u64;
@@ -526,9 +530,6 @@ pub(crate) fn map_maxwell_bar1_userd(
         if !inv_done {
             return None;
         }
-        // Exclude `[MAXWELL_USERD_BAR1_VA..)` from 1:1 identity BAR1 lookups so user VRAM
-        // allocations can never alias the remapped PFIFO USERD aperture.
-        slot.bar1_identity_bytes = slot.bar1_identity_bytes.min(MAXWELL_USERD_BAR1_VA);
         Some(MAXWELL_USERD_BAR1_VA)
     }
 }

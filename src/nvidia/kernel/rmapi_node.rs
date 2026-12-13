@@ -5983,6 +5983,7 @@ pub(crate) unsafe fn dup_user_semsurf_for_modeset(
     dst_handle: u32,
     src_client: u32,
     src_object: u32,
+    out_is_64bit: *mut u8,
 ) -> i32 {
     unsafe extern "C" {
         fn nv_rs_os_tgid() -> u32;
@@ -5990,6 +5991,9 @@ pub(crate) unsafe fn dup_user_semsurf_for_modeset(
     }
     const CLASS_NV_SEMAPHORE_SURFACE: u32 = 0x00da;
     unsafe {
+        if !out_is_64bit.is_null() {
+            *out_is_64bit = 0;
+        }
         if dst_client == 0 || dst_parent == 0 || dst_handle == 0 || src_client == 0 || src_object == 0
         {
             return -22; // -EINVAL
@@ -6019,6 +6023,11 @@ pub(crate) unsafe fn dup_user_semsurf_for_modeset(
         {
             return -13; // -EACCES
         }
+        let is_64bit = node
+            .classes
+            .find(src_client, src_object)
+            .and_then(|e| node.classes.find_semsurf(e.instance))
+            .is_some_and(|rec| rec.is_64bit);
         // Perform the RM DupObject (`op = 0x37`, NVOS55_PARAMETERS at +8) under the same lock
         // so the verified source instance cannot change between authorization and duplication.
         let mut cmd: [u32; 9] = [
@@ -6033,7 +6042,14 @@ pub(crate) unsafe fn dup_user_semsurf_for_modeset(
             0xffff, // NV_ERR_GENERIC
         ];
         execute_kernel_rmapi_op(cmd.as_mut_ptr().cast());
-        if cmd[8] == 0 { 0 } else { -13 }
+        if cmd[8] == 0 {
+            if !out_is_64bit.is_null() {
+                *out_is_64bit = u8::from(is_64bit);
+            }
+            0
+        } else {
+            -13
+        }
     }
 }
 

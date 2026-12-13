@@ -72,7 +72,7 @@ extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 				      struct nv_rs_modeset_vram_alloc *out);
 extern int nv_rs_modeset_dup_user_semsurf(u32 dst_client, u32 dst_parent,
 					  u32 dst_handle, u32 src_client,
-					  u32 src_object);
+					  u32 src_object, u8 *out_is_64bit);
 extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
 						 struct page ***out_pages,
 						 u32 *out_page_count,
@@ -771,6 +771,7 @@ struct nv_rs_kms_semsurf {
 	u64 max_pin_token;
 	u8 *max_va;
 	bool max_same_as_sem;
+	bool is_64bit;
 	bool destroying;
 	struct delayed_work poll_work;
 	struct list_head waiters;
@@ -5852,8 +5853,20 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		return 0;
 	}
 
+	if (hs->hw_detach_pending) {
+		if (!kms_hw_detach_head_core(dev, head))
+			return -EBUSY;
+		hs->hw_active = false;
+		hs->hw_detach_pending = false;
+		hs->hw_disable_cleanup_pending = false;
+		hs->hw_dpy_id = 0;
+		hs->hw_fb_format = 0;
+		hs->hw_evo_wh = 0;
+		hs->hw_evo_storage = 0;
+		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+	}
+
 	needs_modeset = !hs->hw_active ||
-			hs->hw_detach_pending ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0;
 	if ((commit->primary_dma_addr != 0 && !commit->primary_mem) ||
@@ -6699,7 +6712,7 @@ static u64 kms_semsurf_read_slot_locked(struct nv_rs_kms_semsurf *ss, u64 index)
 
 	if (ss->sem_va && off + KMS_SEMSURF_STRIDE <= ss->sem_size) {
 		rmb();
-		if (ss->max_va && off + KMS_SEMSURF_STRIDE <= ss->max_size) {
+		if (!ss->is_64bit && ss->max_va && off + KMS_SEMSURF_STRIDE <= ss->max_size) {
 			/* Exact 580.178.04 _semsurfGetValue 32-bit + maxSubmitted algorithm. */
 			u64 sem32 = (u64)READ_ONCE(*(const u32 *)(ss->sem_va + off));
 			u64 max_sub = READ_ONCE(*(const u64 *)(ss->max_va + off +
@@ -6721,7 +6734,7 @@ static void kms_semsurf_write_slot_locked(struct nv_rs_kms_semsurf *ss,
 
 	ss->values[index] = value;
 	if (ss->sem_va && off + KMS_SEMSURF_STRIDE <= ss->sem_size) {
-		if (ss->max_va && off + KMS_SEMSURF_STRIDE <= ss->max_size) {
+		if (!ss->is_64bit && ss->max_va && off + KMS_SEMSURF_STRIDE <= ss->max_size) {
 			u64 max_sub = READ_ONCE(*(const u64 *)(ss->max_va + off +
 							       KMS_SEMSURF_MAX_SUBMITTED_OFF));
 
@@ -6827,6 +6840,7 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 	struct nv_rs_kms_semsurf *ss;
 	u32 h_dup;
 	u32 ref_mem[2] = { 0, 0 };
+	u8 is_64bit = 0;
 	u64 mapped_slots;
 
 	if (rm_client == 0 && rm_object == 0)
@@ -6842,16 +6856,18 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 		((u32)atomic64_inc_return(&nv_rs_kms_handle_gen) & 0xffffU);
 	/* Exact `nvKmsKapiImportSemaphoreSurface` sequence with caller authorization:
 	 * 1. Authorize the requesting userspace process against `(rm_client, rm_object)`
-	 *    and atomically DupObject the `0x00da` NV_SEMAPHORE_SURFACE under `h_subdevice`.
+	 *    and atomically DupObject the `0x00da` NV_SEMAPHORE_SURFACE under `h_subdevice`,
+	 *    recording RM's authoritative 32-bit vs 64-bit value mode.
 	 * 2. NV_SEMSURF_CTRL_CMD_REF_MEMORY (`0x00da0001`, 8 bytes) to get backing mem handles.
-	 * 3. Pin & vmap both `sem` and any required separate `maxSubmitted` backing pages;
-	 *    fail the import cleanly rather than degrading to private or 64-bit fallback. */
+	 * 3. Pin & vmap `sem` and (for 32-bit mode) any required separate `maxSubmitted` pages;
+	 *    fail the import cleanly rather than degrading to private or wrong-width fallback. */
 	if (nv_rs_modeset_dup_user_semsurf(dev->h_client, NV_KMS_H_SUBDEVICE, h_dup,
-					   rm_client, rm_object) != 0)
+					   rm_client, rm_object, &is_64bit) != 0)
 		goto fail;
 
 	ss->rm_client = dev->h_client;
 	ss->rm_semsurf_handle = h_dup;
+	ss->is_64bit = (is_64bit != 0);
 
 	if (kms_rm_control(dev->h_client, h_dup, 0x00da0001U,
 			   ref_mem, sizeof(ref_mem)) != 0)
@@ -6873,20 +6889,27 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 		goto fail;
 
 	mapped_slots = ss->sem_size / KMS_SEMSURF_STRIDE;
-	if (ss->rm_max_mem_handle == ss->rm_sem_mem_handle) {
-		ss->max_same_as_sem = true;
-		ss->max_va = ss->sem_va;
-		ss->max_size = ss->sem_size;
-	} else if (ss->rm_max_mem_handle != 0) {
-		if (nv_rs_modeset_acquire_rm_sysmem_pages(ss->rm_client, ss->rm_max_mem_handle,
-							  &ss->max_pages, &ss->max_page_count,
-							  &ss->max_size, &ss->max_pin_token) != 0 ||
-		    ss->max_page_count == 0)
-			goto fail;
-		ss->max_va = vmap(ss->max_pages, ss->max_page_count, VM_MAP, PAGE_KERNEL);
-		if (!ss->max_va)
-			goto fail;
-		mapped_slots = min_t(u64, mapped_slots, ss->max_size / KMS_SEMSURF_STRIDE);
+	if (!ss->is_64bit) {
+		if (ss->rm_max_mem_handle == ss->rm_sem_mem_handle) {
+			ss->max_same_as_sem = true;
+			ss->max_va = ss->sem_va;
+			ss->max_size = ss->sem_size;
+		} else if (ss->rm_max_mem_handle != 0) {
+			if (nv_rs_modeset_acquire_rm_sysmem_pages(ss->rm_client,
+								  ss->rm_max_mem_handle,
+								  &ss->max_pages,
+								  &ss->max_page_count,
+								  &ss->max_size,
+								  &ss->max_pin_token) != 0 ||
+			    ss->max_page_count == 0)
+				goto fail;
+			ss->max_va = vmap(ss->max_pages, ss->max_page_count,
+					  VM_MAP, PAGE_KERNEL);
+			if (!ss->max_va)
+				goto fail;
+			mapped_slots = min_t(u64, mapped_slots,
+					     ss->max_size / KMS_SEMSURF_STRIDE);
+		}
 	}
 	if (mapped_slots == 0)
 		goto fail;
