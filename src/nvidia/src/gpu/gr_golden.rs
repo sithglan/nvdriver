@@ -1030,6 +1030,7 @@ fn replay_init_lists_impl<I: Io>(
 
     let st = wait_gr_idle_for(io, is_gm200);
     if st != NvStatus::OK {
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return (st, 43);
     }
 

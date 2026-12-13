@@ -426,20 +426,27 @@ unsafe fn setup_maxwell_bar1(
 pub(crate) const MAXWELL_USERD_BAR1_VA: u64 = 0x0f00_0000;
 
 /// Remaps `[MAXWELL_USERD_BAR1_VA .. MAXWELL_USERD_BAR1_VA + bytes)` inside the active
-/// Maxwell BAR1 identity page tables (`setup_maxwell_bar1`) to `userd_vram_phys` and
-/// invalidates the BAR1 MMU TLB. Returns `Some(MAXWELL_USERD_BAR1_VA)` on success.
+/// Maxwell BAR1 identity page tables (`setup_maxwell_bar1`) to `userd_vram_phys`, verifies
+/// FB flush and BAR1 TLB invalidation complete, and shrinks `bar1_identity_bytes` to
+/// `MAXWELL_USERD_BAR1_VA` so user VRAM allocations cannot alias the remapped USERD window.
+/// Returns `Some(MAXWELL_USERD_BAR1_VA)` on success.
 #[inline(never)]
 pub(crate) fn map_maxwell_bar1_userd(
+    gpu_id: u32,
     pci: *mut c_void,
-    vram_bytes: u64,
     userd_vram_phys: u64,
     bytes: u64,
 ) -> Option<u64> {
-    if pci.is_null() || vram_bytes < 0x2000_0000 || bytes == 0 || bytes > 0x0040_0000 {
+    if pci.is_null() || bytes == 0 || bytes > 0x0040_0000 {
         return None;
     }
+    let end_va = MAXWELL_USERD_BAR1_VA.checked_add(bytes)?;
     unsafe {
-        let mmu_ctrl = rd32(pci, REG_PFB_PRI_MMU_CTRL);
+        let slot = slot_for_gpu_mut(gpu_id)?;
+        if !slot.rt.bar1_bound || slot.rt.bar1_pdb_phys == 0 || slot.bar1_identity_bytes < end_va {
+            return None;
+        }
+        let mmu_ctrl = rd32_checked(pci, REG_PFB_PRI_MMU_CTRL).ok()?;
         if (mmu_ctrl >> 20) == 0xbad || mmu_ctrl == u32::MAX {
             return None;
         }
@@ -450,16 +457,16 @@ pub(crate) fn map_maxwell_bar1_userd(
             return None;
         }
         let pde_span: u64 = 128 * 1024 * 1024;
-        let base = (vram_bytes & !0x000f_ffff).saturating_sub(0x0010_0000);
-        let pdb_phys = base + 0x1000;
-        let pt_base = base + 0x4000;
+        let pdb_phys = slot.rt.bar1_pdb_phys;
+        let pt_base = pdb_phys + 0x3000;
         let pde_idx = MAXWELL_USERD_BAR1_VA / pde_span;
         let first_entry = (MAXWELL_USERD_BAR1_VA % pde_span) / page_bytes;
         let count = bytes / page_bytes;
         let pt_phys = pt_base + pde_idx * 0x4000;
 
-        let saved_win = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let saved_win = rd32_checked(pci, REG_PBUS_BAR0_WINDOW).ok()?;
         let mut cur_win = u32::MAX;
+        let mut write_ok = true;
         let mut i = 0u64;
         while i < count {
             let pa = userd_vram_phys + i * page_bytes;
@@ -467,36 +474,61 @@ pub(crate) fn map_maxwell_bar1_userd(
             let addr = pt_phys + (first_entry + i) * 8;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                wr32(pci, REG_PBUS_BAR0_WINDOW, win);
-                let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+                if wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_err()
+                    || rd32_checked(pci, REG_PBUS_BAR0_WINDOW).is_err()
+                {
+                    write_ok = false;
+                    break;
+                }
                 cur_win = win;
             }
             let off = REG_PRAMIN_BASE + ((addr & 0xffff) as u32);
-            wr32(pci, off, pte[0]);
-            wr32(pci, off + 4, pte[1]);
+            if wr32_checked(pci, off, pte[0]).is_err()
+                || wr32_checked(pci, off + 4, pte[1]).is_err()
+            {
+                write_ok = false;
+                break;
+            }
             i += 1;
         }
-        wr32(pci, REG_PBUS_BAR0_WINDOW, saved_win);
-        let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
+            && rd32_checked(pci, REG_PBUS_BAR0_WINDOW).is_ok();
+        if !write_ok || !restore_ok {
+            return None;
+        }
 
-        // Flush FB and invalidate BAR1 PDB TLB.
-        wr32(pci, 0x0007_0000, 1);
+        // Flush FB and verify completion before invalidating BAR1 PDB TLB.
+        wr32_checked(pci, 0x0007_0000, 1).ok()?;
+        let mut flushed = false;
         for _ in 0..10_000 {
-            if (rd32(pci, 0x0007_0000) & 1) == 0 {
+            if (rd32_checked(pci, 0x0007_0000).ok()? & 1) == 0 {
+                flushed = true;
                 break;
             }
         }
-        wr32(
+        if !flushed {
+            return None;
+        }
+        wr32_checked(
             pci,
             REG_PFB_PRI_MMU_INVALIDATE_PDB,
             mmu_invalidate_pdb_vidmem(pdb_phys),
-        );
-        wr32(pci, REG_PFB_PRI_MMU_INVALIDATE, MMU_INVALIDATE_BAR1);
+        )
+        .ok()?;
+        wr32_checked(pci, REG_PFB_PRI_MMU_INVALIDATE, MMU_INVALIDATE_BAR1).ok()?;
+        let mut inv_done = false;
         for _ in 0..10_000 {
-            if (rd32(pci, REG_PFB_PRI_MMU_CTRL) & MMU_CTRL_INVALIDATE_DONE) != 0 {
+            if (rd32_checked(pci, REG_PFB_PRI_MMU_CTRL).ok()? & MMU_CTRL_INVALIDATE_DONE) != 0 {
+                inv_done = true;
                 break;
             }
         }
+        if !inv_done {
+            return None;
+        }
+        // Exclude `[MAXWELL_USERD_BAR1_VA..)` from 1:1 identity BAR1 lookups so user VRAM
+        // allocations can never alias the remapped PFIFO USERD aperture.
+        slot.bar1_identity_bytes = slot.bar1_identity_bytes.min(MAXWELL_USERD_BAR1_VA);
         Some(MAXWELL_USERD_BAR1_VA)
     }
 }

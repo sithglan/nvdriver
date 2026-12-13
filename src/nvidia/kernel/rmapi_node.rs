@@ -2777,7 +2777,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 engine.gr_ctx_count = engine.gr_ctx_count.max(4);
             }
             if let Some(regions) = golden {
-                let _ = engine.init_maxwell_golden_ctx(regions);
+                if !engine.init_maxwell_golden_ctx(regions) {
+                    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
+                    return Err(-5);
+                }
             }
         }
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
@@ -2991,9 +2994,23 @@ pub(crate) unsafe fn activate_legacy_runtime(
             total_vram,
             legacy_bar1_size,
         );
-        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
-            if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-                let _ = engine.init_maxwell_userd_bar1(total_vram);
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+            && crate::evo_display::has_gpu(gpu_id)
+        {
+            let userd_res = if let Some(engine) =
+                (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)
+            {
+                engine.init_maxwell_userd_bar1()
+            } else {
+                Err(-19)
+            };
+            if let Err(err) = userd_res {
+                crate::evo_display::unregister_pre_gsp_display(gpu_id);
+                let _ = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
+                if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                    facts.video = None;
+                }
+                return Err(err);
             }
         }
         crate::modeset_ffi::register_live_gpu(gpu_id);
@@ -5948,6 +5965,75 @@ pub(crate) unsafe fn query_modeset_rm_mem(
             }
             _ => -19, // -ENODEV
         }
+    }
+}
+
+/// Authorizes the calling userspace process (`current` TGID / `CAP_SYS_ADMIN`) against the exact
+/// source `0x00da` (`NV_SEMAPHORE_SURFACE`) object `(src_client, src_object)` and atomically
+/// duplicates it into the kernel modeset client `(dst_client, dst_parent, dst_handle)` under
+/// `nv_rs_rmapi_lock` so render-node callers cannot cross the RM client boundary.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn dup_user_semsurf_for_modeset(
+    dst_client: u32,
+    dst_parent: u32,
+    dst_handle: u32,
+    src_client: u32,
+    src_object: u32,
+) -> i32 {
+    unsafe extern "C" {
+        fn nv_rs_os_tgid() -> u32;
+        fn nv_rs_os_capable_admin() -> bool;
+    }
+    const CLASS_NV_SEMAPHORE_SURFACE: u32 = 0x00da;
+    unsafe {
+        if dst_client == 0 || dst_parent == 0 || dst_handle == 0 || src_client == 0 || src_object == 0
+        {
+            return -22; // -EINVAL
+        }
+        let node_ptr = RMAPI_NODE_PTR;
+        if !valid(node_ptr) {
+            return -19; // -ENODEV
+        }
+        let node = &*node_ptr;
+        let Some(src_obj) = node.server.object(src_client, src_object) else {
+            return -2; // -ENOENT
+        };
+        if src_obj.class != CLASS_NV_SEMAPHORE_SURFACE {
+            return -22; // -EINVAL
+        }
+        let user_caller = Caller {
+            owner: u64::MAX,
+            pid: nv_rs_os_tgid(),
+            admin: nv_rs_os_capable_admin(),
+            gpu_access: 0,
+            pinned: false,
+        };
+        if node
+            .server
+            .may_share(&user_caller, src_client, src_object)
+            .is_err()
+        {
+            return -13; // -EACCES
+        }
+        // Perform the RM DupObject (`op = 0x37`, NVOS55_PARAMETERS at +8) under the same lock
+        // so the verified source instance cannot change between authorization and duplication.
+        let mut cmd: [u32; 9] = [
+            0x37, // NV_RM_OP_DUP_OBJECT
+            0,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            src_client,
+            src_object,
+            0,      // flags
+            0xffff, // NV_ERR_GENERIC
+        ];
+        execute_kernel_rmapi_op(cmd.as_mut_ptr().cast());
+        if cmd[8] == 0 { 0 } else { -13 }
     }
 }
 

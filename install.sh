@@ -254,6 +254,24 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   for family in "${pre_gsp_families[@]}"; do
     if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
       missing_families+=("$family")
+    elif [ "$family" = "gm20x" ] && ! python3 -c '
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+if not data.startswith(b"NVRSFW01") or len(data) < 48:
+    sys.exit(0)
+_, count = struct.unpack_from("<II", data, 8)
+descs = {
+    struct.unpack_from("<I", data, 48 + i * 64)[0]
+    for i in range(count)
+    if 48 + (i + 1) * 64 <= len(data)
+}
+required = {
+    0x11482b8, 0x1148ac8, 0x11492f0, 0x11493f8,
+    0x1149c80, 0x114a478, 0x114a568, 0x114b0d8,
+}
+sys.exit(0 if required.issubset(descs) else 1)
+' "$pre_gsp_dir/$family.fw"; then
+      missing_families+=("$family")
     fi
   done
   if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then

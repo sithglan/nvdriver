@@ -70,6 +70,9 @@ extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 				      struct nv_rs_modeset_vram_alloc *out);
+extern int nv_rs_modeset_dup_user_semsurf(u32 dst_client, u32 dst_parent,
+					  u32 dst_handle, u32 src_client,
+					  u32 src_object);
 extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
 						 struct page ***out_pages,
 						 u32 *out_page_count,
@@ -1054,24 +1057,6 @@ static void kms_dma_release(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id,
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
 	(void)kms_rm_free_status(h_root, h_parent, h_old);
-}
-
-static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
-		      u32 h_client_src, u32 h_object_src, u32 flags)
-{
-	struct nv_rm_op_dup_cmd cmd;
-
-	memset(&cmd, 0, sizeof(cmd));
-	cmd.op = NV_RM_OP_DUP_OBJECT;
-	cmd.h_client = h_client;
-	cmd.h_parent = h_parent;
-	cmd.h_object = h_object;
-	cmd.h_client_src = h_client_src;
-	cmd.h_object_src = h_object_src;
-	cmd.flags = flags;
-	cmd.status = 0xffffU;
-	nv_rs_modeset_op(NULL, &cmd);
-	return cmd.status;
 }
 
 static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state *hs)
@@ -2181,43 +2166,38 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	}
 
 	if (gpu_id != 0) {
-		rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
-		if (rc == 0) {
-			/* The display session programs the core channel and aligns the
-			 * window PUT against the inherited GET, so the user area has to be
-			 * mapped before it runs.  A display device whose mapping did not
-			 * come up can never submit a commit, and no later call redoes the
-			 * channel setup, so it is refused here -- while no RM object exists
-			 * to unwind.  Publishing it instead would answer -EIO to every flip
-			 * for the rest of the device's life. */
-			kms_map_disp_bar0(dev);
-			if (dev->caps.display_present && dev->caps.bar0_phys != 0 &&
-			    !dev->disp_bar0) {
-				pr_warn("nvidia_rs_modeset: display user area unmappable, refusing to open gpu_id=%u\n",
-					gpu_id);
-				/* The front-end mapping is separate and may have come
-				 * up while the user area did not; nothing else owns it
-				 * once the device is dropped here. */
-				if (dev->disp_fe) {
-					iounmap(dev->disp_fe);
-					dev->disp_fe = NULL;
+		/* Open the GPU first so asynchronous runtime bring-up finishes and registers
+		 * live display/engine state before querying capabilities or creating the KMS RM session. */
+		if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
+			dev->rm_open = true;
+			rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
+			if (rc == 0) {
+				kms_map_disp_bar0(dev);
+				if (dev->caps.display_present && dev->caps.bar0_phys != 0 &&
+				    !dev->disp_bar0) {
+					pr_warn("nvidia_rs_modeset: display user area unmappable, refusing to open gpu_id=%u\n",
+						gpu_id);
+					if (dev->disp_fe) {
+						iounmap(dev->disp_fe);
+						dev->disp_fe = NULL;
+					}
+					nv_rs_modeset_close_gpu(gpu_id, NULL);
+					dev->rm_open = false;
+					kfree(dev->session_retention);
+					kfree(dev);
+					mutex_unlock(&nv_rs_kms_open_lock);
+					return -ENODEV;
 				}
-				kfree(dev->session_retention);
-				kfree(dev);
-				mutex_unlock(&nv_rs_kms_open_lock);
-				return -ENODEV;
-			}
-			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
-				dev->rm_open = true;
-				/* A teardown whose client free GSP-RM refused parked its
-				 * buffers in the core module.  Retry that free here: the RM
-				 * path is alive again, and no client of this open exists yet,
-				 * so the numeric handle the parked entry names cannot belong
-				 * to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
 				kms_init_rm_display_session(dev);
+			} else {
+				nv_rs_modeset_close_gpu(gpu_id, NULL);
+				dev->rm_open = false;
 			}
 		} else {
+			rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
+		}
+		if (rc != 0) {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
 			dev->caps.gpu_id = gpu_id;
 			dev->caps.display_present = 1;
@@ -6837,77 +6817,87 @@ static struct nv_rs_kms_semsurf *kms_semsurf_create(struct nv_rs_kms_device *dev
 	return ss;
 }
 
+static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
+				struct nv_rs_kms_semsurf *ss);
+
 static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev,
 						    u32 rm_client, u32 rm_object,
 						    u64 size)
 {
 	struct nv_rs_kms_semsurf *ss;
+	u32 h_dup;
+	u32 ref_mem[2] = { 0, 0 };
+	u64 mapped_slots;
+
+	if (rm_client == 0 && rm_object == 0)
+		return kms_semsurf_create(dev, size);
+	if (!dev || !dev->h_client || rm_client == 0 || rm_object == 0)
+		return NULL;
 
 	ss = kms_semsurf_create(dev, size);
 	if (!ss)
 		return NULL;
-	if (dev && dev->h_client && rm_client != 0 && rm_object != 0) {
-		u32 h_dup = 0x000b0000U +
-			    ((u32)atomic64_inc_return(&nv_rs_kms_handle_gen) & 0xffffU);
-		/* Exact `nvKmsKapiImportSemaphoreSurface` sequence:
-		 * 1. DupObject (0x37) the user's 0x00da NV_SEMAPHORE_SURFACE under h_subdevice.
-		 * 2. NV_SEMSURF_CTRL_CMD_REF_MEMORY (0x00da0001, 8 bytes) to get backing mem handles.
-		 * 3. Pin & vmap the GPU-coherent sysmem backing pages so waiters observe GPU signals. */
-		if (kms_rm_dup(dev->h_client, NV_KMS_H_SUBDEVICE, h_dup,
-			       rm_client, rm_object, 0) == 0) {
-			u32 ref_mem[2] = { 0, 0 };
 
-			ss->rm_client = dev->h_client;
-			ss->rm_semsurf_handle = h_dup;
-			if (kms_rm_control(dev->h_client, h_dup, 0x00da0001U,
-					   ref_mem, sizeof(ref_mem)) == 0) {
-				ss->rm_sem_mem_handle = ref_mem[0];
-				ss->rm_max_mem_handle = ref_mem[1];
-				if (ss->rm_sem_mem_handle &&
-				    nv_rs_modeset_acquire_rm_sysmem_pages(
-					    ss->rm_client, ss->rm_sem_mem_handle,
-					    &ss->sem_pages, &ss->sem_page_count,
-					    &ss->sem_size, &ss->sem_pin_token) == 0 &&
-				    ss->sem_page_count > 0) {
-					ss->sem_va = vmap(ss->sem_pages, ss->sem_page_count,
-							  VM_MAP, PAGE_KERNEL);
-					if (!ss->sem_va) {
-						kms_semsurf_release_pages(ss->sem_pages,
-									  ss->sem_page_count,
-									  NULL,
-									  ss->sem_pin_token);
-						ss->sem_pages = NULL;
-						ss->sem_page_count = 0;
-						ss->sem_size = 0;
-						ss->sem_pin_token = 0;
-					} else if (ss->rm_max_mem_handle == ss->rm_sem_mem_handle) {
-						ss->max_same_as_sem = true;
-						ss->max_va = ss->sem_va;
-						ss->max_size = ss->sem_size;
-					} else if (ss->rm_max_mem_handle != 0 &&
-						   nv_rs_modeset_acquire_rm_sysmem_pages(
-							   ss->rm_client, ss->rm_max_mem_handle,
-							   &ss->max_pages, &ss->max_page_count,
-							   &ss->max_size, &ss->max_pin_token) == 0 &&
-						   ss->max_page_count > 0) {
-						ss->max_va = vmap(ss->max_pages, ss->max_page_count,
-								  VM_MAP, PAGE_KERNEL);
-						if (!ss->max_va) {
-							kms_semsurf_release_pages(ss->max_pages,
-										  ss->max_page_count,
-										  NULL,
-										  ss->max_pin_token);
-							ss->max_pages = NULL;
-							ss->max_page_count = 0;
-							ss->max_size = 0;
-							ss->max_pin_token = 0;
-						}
-					}
-				}
-			}
-		}
+	h_dup = 0x000b0000U +
+		((u32)atomic64_inc_return(&nv_rs_kms_handle_gen) & 0xffffU);
+	/* Exact `nvKmsKapiImportSemaphoreSurface` sequence with caller authorization:
+	 * 1. Authorize the requesting userspace process against `(rm_client, rm_object)`
+	 *    and atomically DupObject the `0x00da` NV_SEMAPHORE_SURFACE under `h_subdevice`.
+	 * 2. NV_SEMSURF_CTRL_CMD_REF_MEMORY (`0x00da0001`, 8 bytes) to get backing mem handles.
+	 * 3. Pin & vmap both `sem` and any required separate `maxSubmitted` backing pages;
+	 *    fail the import cleanly rather than degrading to private or 64-bit fallback. */
+	if (nv_rs_modeset_dup_user_semsurf(dev->h_client, NV_KMS_H_SUBDEVICE, h_dup,
+					   rm_client, rm_object) != 0)
+		goto fail;
+
+	ss->rm_client = dev->h_client;
+	ss->rm_semsurf_handle = h_dup;
+
+	if (kms_rm_control(dev->h_client, h_dup, 0x00da0001U,
+			   ref_mem, sizeof(ref_mem)) != 0)
+		goto fail;
+
+	ss->rm_sem_mem_handle = ref_mem[0];
+	ss->rm_max_mem_handle = ref_mem[1];
+	if (!ss->rm_sem_mem_handle)
+		goto fail;
+
+	if (nv_rs_modeset_acquire_rm_sysmem_pages(ss->rm_client, ss->rm_sem_mem_handle,
+						  &ss->sem_pages, &ss->sem_page_count,
+						  &ss->sem_size, &ss->sem_pin_token) != 0 ||
+	    ss->sem_page_count == 0)
+		goto fail;
+
+	ss->sem_va = vmap(ss->sem_pages, ss->sem_page_count, VM_MAP, PAGE_KERNEL);
+	if (!ss->sem_va)
+		goto fail;
+
+	mapped_slots = ss->sem_size / KMS_SEMSURF_STRIDE;
+	if (ss->rm_max_mem_handle == ss->rm_sem_mem_handle) {
+		ss->max_same_as_sem = true;
+		ss->max_va = ss->sem_va;
+		ss->max_size = ss->sem_size;
+	} else if (ss->rm_max_mem_handle != 0) {
+		if (nv_rs_modeset_acquire_rm_sysmem_pages(ss->rm_client, ss->rm_max_mem_handle,
+							  &ss->max_pages, &ss->max_page_count,
+							  &ss->max_size, &ss->max_pin_token) != 0 ||
+		    ss->max_page_count == 0)
+			goto fail;
+		ss->max_va = vmap(ss->max_pages, ss->max_page_count, VM_MAP, PAGE_KERNEL);
+		if (!ss->max_va)
+			goto fail;
+		mapped_slots = min_t(u64, mapped_slots, ss->max_size / KMS_SEMSURF_STRIDE);
 	}
+	if (mapped_slots == 0)
+		goto fail;
+	/* Limit imported semaphore indices to live 32-byte RM backing slots so no index can
+	 * exceed the mapped backing and silently redirect to the private shadow array. */
+	ss->count = min_t(u64, ss->count, mapped_slots);
 	return ss;
+
+fail:
+	kms_semsurf_destroy(dev, ss);
+	return NULL;
 }
 
 static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,

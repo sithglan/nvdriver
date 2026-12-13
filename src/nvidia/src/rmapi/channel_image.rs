@@ -79,10 +79,14 @@ impl PdbWords {
         }
     }
 
-    /// `gmmuInstBlkInitPdb_GM20X` (`_nv040836rm`): Maxwell MMU v1 page directory with
-    /// 64 KiB per-VAS big pages (`PDB_BIG_PAGE_64K`), no `PDB_VER2` bit, no fault-replay bits.
-    pub fn new_v1(directory: &PageDir) -> Self {
-        let mut lo = (directory.address as u32 & !0xfff) | PDB_BIG_PAGE_64K;
+    /// `gmmuInstBlkInitPdb_GM10X`/`_GM20X` (`_nv040836rm`): Maxwell MMU v1 page directory,
+    /// setting bit 11 (`PDB_BIG_PAGE_64K`) only on Maxwell Gen2 (`GM20x`) where per-VAS big
+    /// page selection is supported, with no `PDB_VER2` or fault-replay bits.
+    pub fn new_v1(directory: &PageDir, per_vas_big_page: bool) -> Self {
+        let mut lo = directory.address as u32 & !0xfff;
+        if per_vas_big_page {
+            lo |= PDB_BIG_PAGE_64K;
+        }
         if directory.sysmem {
             lo |= PDB_TARGET_SYS_COHERENT | PDB_VOLATILE;
         }

@@ -8157,6 +8157,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             _ => None,
         };
         let Some(slot) = self.classes.spaces.ensure_slot() else {
+            if let Some(dir) = directory {
+                self.engine.free_vaspace_page_dir(device.gpu_id, dir.address);
+            }
             return status::INSUFFICIENT_RESOURCES;
         };
         *slot = Some(SpaceEntry {
@@ -8169,6 +8172,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let result = self.child(object, Kind::VaSpace);
         if result != status::OK {
             self.classes.remove(object.client, object.handle);
+            if let Some(dir) = directory {
+                self.engine.free_vaspace_page_dir(device.gpu_id, dir.address);
+            }
         }
         result
     }
@@ -10966,12 +10972,78 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             );
         }
         if object.client == object.handle {
+            loop {
+                let mut found: Option<(u32, u64)> = None;
+                let mut idx = 0usize;
+                while idx < self.classes.spaces.len() {
+                    if let Some(sp) = self.classes.spaces[idx] {
+                        if sp.client == object.client {
+                            self.classes.spaces[idx] = None;
+                            found = match (sp.space, sp.directory) {
+                                (Constructed::New(va), Some(dir))
+                                    if !va.externally_owned && !dir.sysmem && dir.address != 0 =>
+                                {
+                                    let gpu_id = self
+                                        .classes
+                                        .find(sp.client, sp.handle)
+                                        .map_or(0, |e| e.gpu_id);
+                                    Some((gpu_id, dir.address))
+                                }
+                                _ => Some((0, 0)),
+                            };
+                            break;
+                        }
+                    }
+                    idx += 1;
+                }
+                let Some((gpu_id, addr)) = found else {
+                    break;
+                };
+                if gpu_id != 0 && addr != 0 {
+                    let still_referenced = self
+                        .classes
+                        .spaces
+                        .iter()
+                        .flatten()
+                        .any(|sp| sp.directory.is_some_and(|d| d.address == addr));
+                    if !still_referenced {
+                        self.engine.free_vaspace_page_dir(gpu_id, addr);
+                    }
+                }
+            }
             self.classes.remove_client(self.os, object.client);
             return;
         }
+        let freed_space_dir = self
+            .classes
+            .spaces
+            .iter()
+            .flatten()
+            .find(|sp| sp.client == object.client && sp.handle == object.handle)
+            .and_then(|sp| match (sp.space, sp.directory) {
+                (Constructed::New(va), Some(dir))
+                    if !va.externally_owned && !dir.sysmem && dir.address != 0 =>
+                {
+                    Some(dir.address)
+                }
+                _ => None,
+            });
         let Some(entry) = self.classes.remove(object.client, object.handle) else {
             return;
         };
+        if entry.kind == Kind::VaSpace {
+            if let Some(addr) = freed_space_dir {
+                let still_referenced = self
+                    .classes
+                    .spaces
+                    .iter()
+                    .flatten()
+                    .any(|sp| sp.directory.is_some_and(|d| d.address == addr));
+                if !still_referenced {
+                    self.engine.free_vaspace_page_dir(entry.gpu_id, addr);
+                }
+            }
+        }
         if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
             if !self
                 .classes
@@ -12453,7 +12525,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             // 0x20801208 `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` (`_nv058155rm` -> `_nv057917rm`,
-            // 24 bytes: `+0 hClient`, `+4 hChannel`, `+8 vMemPtr`, `+16 zcullMode`).
+            // 24 bytes: `+0 hClient`, `+4 hChannel`, `+8 vMemPtr`, `+16 zcullMode`, `+20 flags`).
             ctrl_ext6::CMD_GR_1208 => {
                 if params.len() < 24 {
                     return status::INVALID_PARAM_STRUCT;
@@ -12465,17 +12537,41 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let c = get(params, 0);
                     if c == 0 { object.client } else { c }
                 };
+                if h_client != object.client {
+                    return status::INSUFFICIENT_PERMISSIONS;
+                }
                 let h_chan = get(params, 4);
+                let v_mem_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
                 let zcull_mode = get(params, 16);
                 if zcull_mode > 3 {
                     return status::INVALID_ARGUMENT;
                 }
-                let valid = self.classes.is_channel(h_client, h_chan)
-                    || self.classes.channels.group(h_client, h_chan).is_some();
-                if !valid {
-                    return status::INVALID_OBJECT_HANDLE;
+                // `NV2080_CTRL_CTXSW_ZCULL_MODE_STREAM_OUT` (3) is not wired yet.
+                if zcull_mode == 3 {
+                    return status::NOT_SUPPORTED;
                 }
-                status::OK
+                // Hardware `NV_CTXSW_MAIN_IMAGE_ZCULL_PTR` stores `vMemPtr >> 8` (256-byte aligned).
+                if (v_mem_ptr & 0xff) != 0 || (zcull_mode == 2 && v_mem_ptr == 0) {
+                    return status::INVALID_ARGUMENT;
+                }
+                let group_id = if let Some(ch) = self.classes.channels.channel(h_client, h_chan) {
+                    if ch.gpu != entry.gpu_id {
+                        return status::INVALID_OBJECT_HANDLE;
+                    }
+                    match self.classes.channels.group(h_client, ch.group) {
+                        Some(g) => g.id,
+                        None => return status::INVALID_OBJECT_HANDLE,
+                    }
+                } else if let Some(g) = self.classes.channels.group(h_client, h_chan) {
+                    if g.gpu != entry.gpu_id {
+                        return status::INVALID_OBJECT_HANDLE;
+                    }
+                    g.id
+                } else {
+                    return status::INVALID_OBJECT_HANDLE;
+                };
+                self.engine
+                    .bind_gr_ctxsw_zcull(entry.gpu_id, group_id, v_mem_ptr, zcull_mode)
             }
             // 0x801308 `_nv022261rm` [A]: stores ZBC reference mode (< 4) at Device+0x1dc.
             CMD_FB_SET_ZBC_REFERENCED => {

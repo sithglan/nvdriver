@@ -619,6 +619,19 @@ pub trait Engine {
         status::NOT_SUPPORTED
     }
 
+    /// `0x20801208` (`NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND`): programs `NV_CTXSW_MAIN_IMAGE_ZCULL`
+    /// (`+0x1c`) and `NV_CTXSW_MAIN_IMAGE_ZCULL_PTR{_HI}` (`+0x20`/`+0x60`) in the TSG's GR
+    /// context switch main image header.
+    fn bind_gr_ctxsw_zcull(
+        &mut self,
+        _gpu: u32,
+        _group: u32,
+        _v_mem_ptr: u64,
+        _zcull_mode: u32,
+    ) -> NvStatus {
+        status::OK
+    }
+
     /// Hardware-scrubs (zeroes) a newly allocated user VRAM range (`NV01_MEMORY_LOCAL_USER` `0x40`)
     /// matching stock 580.178.04 scrub-on-free/alloc guarantees (CE `0xC3B5` `LOCAL_FB` memset).
     fn scrub_video_memory(
@@ -731,9 +744,19 @@ pub trait Engine {
         None
     }
 
+    /// Releases a previously allocated Maxwell MMU v1 hardware root page directory and any
+    /// small-page tables attached to it once no VA-space handle references `pdb`.
+    fn free_vaspace_page_dir(&mut self, _gpu: u32, _pdb: u64) {}
+
     /// Returns `true` for Maxwell MMU v1 GPUs (`GM107`..`GM206`) whose instance blocks use
     /// `_nv040836rm` (no `PDB_VER2` bit, no Volta SCG subcontext table).
     fn uses_mmu_v1(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Returns `true` for Maxwell Gen2 (`GM200`/`GM204`/`GM206`) MMU v1 GPUs that support
+    /// per-VAS big-page selection in bit 11 of `RAMIN_PAGE_DIR_BASE_LO`.
+    fn uses_mmu_v1_per_vas_big_page(&self, _gpu: u32) -> bool {
         false
     }
 
@@ -1891,6 +1914,12 @@ impl<A: RmAlloc> Table<A> {
                 Err(status) => return status,
             }
         };
+        if engine.uses_mmu_v1(group.gpu) && veid != 0 {
+            if let Some(group) = self.group_mut(request.client, request.parent) {
+                group.subcontexts &= !(1 << veid);
+            }
+            return status::NOT_SUPPORTED;
+        }
         if self.member_count(request.client, request.parent) != 0 {
             // kctxshareInit_HAL `_nv040058rm` for a group that already has channels: the
             // group is taken off the hardware and every channel's instance block gets the
@@ -2085,9 +2114,10 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // Pascal's six-bit TSG length is checked before allocating a CHID
+        // Maxwell & Pascal's six-bit TSG length is checked before allocating a CHID
         // or modifying any channel/runlist state.
-        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
+        let max_members = if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL)
+        {
             63
         } else {
             MAX_GROUP_CHANNELS
@@ -2117,6 +2147,10 @@ impl<A: RmAlloc> Table<A> {
             if share.group != group_handle {
                 cleanup_rm_group(self, engine);
                 return status::INVALID_OBJECT_PARENT;
+            }
+            if engine.uses_mmu_v1(request.gpu) && share.veid != 0 {
+                cleanup_rm_group(self, engine);
+                return status::NOT_SUPPORTED;
             }
             (
                 share.veid,
@@ -2520,7 +2554,7 @@ impl<A: RmAlloc> Table<A> {
         let group = physical.group;
         let mmu_v1 = engine.uses_mmu_v1(gpu);
         let base = if mmu_v1 {
-            PdbWords::new_v1(&physical.directory)
+            PdbWords::new_v1(&physical.directory, engine.uses_mmu_v1_per_vas_big_page(gpu))
         } else {
             PdbWords::new(&physical.directory, physical.space.space.fault_capable)
         };

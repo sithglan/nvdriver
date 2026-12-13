@@ -129,6 +129,54 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertEqual(args, [])
         self.assertEqual(installed, dict.fromkeys(PACKS, b"staged"))
 
+    def test_refreshes_stale_gm20x_pack_missing_gm200_netlist(self):
+        import struct
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            shutil.copyfile(ROOT / "install.sh", work / "install.sh")
+            (work / "hooks.sh").write_text(HOOKS)
+            (work / "sys/module/nvidia_rs").mkdir(parents=True)
+            (work / "sys/module/nvidia_rs/srcversion").write_text("fixture\n")
+            (work / "firmware").mkdir()
+            obj = work / "src" / RM_OBJECT
+            obj.parent.mkdir(parents=True)
+            obj.touch()
+            (work / STAGED).mkdir(parents=True, exist_ok=True)
+            for name in PACKS:
+                (work / STAGED / name).write_bytes(b"staged")
+            # Write an older NVRSFW01 gm20x.fw container lacking the GM200 direct descriptors.
+            stale = b"NVRSFW01" + struct.pack("<II", 1, 0) + (b"\0" * 32)
+            (work / STAGED / "gm20x.fw").write_bytes(stale)
+            (work / "tools").mkdir()
+            (work / "tools/extract_gv100_firmware.py").write_text(f"""
+from pathlib import Path
+import sys
+
+with Path("extract-args").open("a") as log:
+    print(*sys.argv[1:], file=log)
+family = sys.argv[-1]
+stage = Path({str(STAGED)!r})
+stage.mkdir(parents=True, exist_ok=True)
+(stage / f"{{family}}.fw").write_bytes(b"refreshed")
+""")
+            proc = subprocess.run([
+                *self.sandbox, "--dev", "/dev", "--ro-bind", str(work / "sys"), "/sys",
+                "--ro-bind", str(work / "src"), "/usr/src",
+                "--bind", str(work / "firmware"), "/usr/lib/firmware",
+                "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
+                "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
+                "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
+                "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", "1",
+                "--setenv", "BIND_DEV_NODES", "0", "--setenv", "CONFIGURE_MODPROBE", "0",
+                "/bin/bash", "/work/install.sh",
+            ], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(
+                (work / "extract-args").read_text().splitlines(),
+                [f"--rm-object /usr/src/{RM_OBJECT} --family gm20x"],
+            )
+            self.assertEqual((work / "firmware" / FIRMWARE / "gm20x.fw").read_bytes(), b"refreshed")
+
     def test_extraction_opt_out_still_installs_staged_packs(self):
         args, installed, _, _ = self.exercise(["gv100.fw"], extract="0")
         self.assertEqual(args, [])

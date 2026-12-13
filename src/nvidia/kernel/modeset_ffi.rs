@@ -1267,6 +1267,34 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
     }
 }
 
+/// Authorizes the calling userspace process against `(src_client, src_object)` and atomically
+/// duplicates the `0x00da` (`NV_SEMAPHORE_SURFACE`) handle into the kernel modeset client.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_dup_user_semsurf(
+    dst_client: u32,
+    dst_parent: u32,
+    dst_handle: u32,
+    src_client: u32,
+    src_object: u32,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::dup_user_semsurf_for_modeset(
+            dst_client, dst_parent, dst_handle, src_client, src_object,
+        )
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (dst_client, dst_parent, dst_handle, src_client, src_object);
+        -19
+    }
+}
+
 /// Acquires retained CPU `struct page **` backing for a page-backed RM sysmem/user-pages
 /// handle (`Backing::System` or `Backing::UserPages`) imported via `0x00003d06`.
 ///
