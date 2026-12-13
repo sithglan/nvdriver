@@ -521,13 +521,23 @@ impl LiveIrqContext {
                 }
             }
         }
-        let rem = rd(&mut io, PMC_INTR_0) & mask;
-        if rem == 0 && self.armed.load(Ordering::SeqCst) {
-            wr(&mut io, XVE_EOI, 0);
-            wr(&mut io, PMC_INTR_EN_0, 1);
+        let rem_res = io.read32(PMC_INTR_0);
+        let rearmed = if let Ok(raw) = rem_res {
+            if raw != u32::MAX && (raw & mask) == 0 && self.armed.load(Ordering::SeqCst) {
+                (0..2).any(|_| {
+                    io.write32(XVE_EOI, 0).is_ok()
+                        && io.write32(PMC_INTR_EN_0, 1).is_ok()
+                })
+            } else {
+                false
+            }
         } else {
-            wr(&mut io, PMC_INTR_EN_0, 0);
-            wr(&mut io, 0x640, 0);
+            false
+        };
+        if !rearmed {
+            let rem = rem_res.map_or(u32::MAX, |r| r & mask);
+            let _ = io.write32(PMC_INTR_EN_0, 0);
+            let _ = io.write32(0x640, 0);
             self.armed.store(false, Ordering::SeqCst);
             if rem != 0 {
                 unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, rem) };
@@ -2269,39 +2279,52 @@ impl LiveEngine {
             return;
         };
         self.disarm_pgraph_irq();
+        if self.has_retained_owned_irq() {
+            return;
+        }
         irq_ctx.is_maxwell.store(true, Ordering::Release);
         irq_ctx.sync_from_engine(self.pci, self.gpu_id, self.runtime_gen, self.irq_servicer);
-        self.wr32(u64::from(PMC_INTR_EN_0), 0);
-        let _ = self.rd32(u64::from(PMC_INTR_EN_0));
-        self.wr32(0x2100, u32::MAX);
-        self.wr32(0x2140, 0x2000_0000);
-        for p in 0..3u64 {
-            let base = 0x4_0000 + p * 0x2000;
-            let stall = self.rd32(base + 0x13c);
-            if stall != u32::MAX {
-                self.wr32(base + 0x13c, stall & !0x800);
+        let setup_ok = (|| -> Result<(), NvStatus> {
+            self.pci_write32_checked(u64::from(PMC_INTR_EN_0), 0)?;
+            let _ = self.pci_read32_checked(u64::from(PMC_INTR_EN_0))?;
+            // Clear pending PFIFO/PBDMA/PGRAPH state and enable only PBDMA SW_METHOD + PGRAPH.
+            self.pci_write32_checked(0x2100, u32::MAX)?;
+            self.pci_write32_checked(0x2140, 0x2000_0000)?; // NV_PFIFO_INTR_EN_0_PBDMA_INTR (bit 29)
+            for p in 0..3u64 {
+                let base = 0x4_0000 + p * 0x2000;
+                // `_nv027979rm`: clear PBDMA INTR_STALL bit 11 (`ACQUIRE`) before arming.
+                let stall = self.pci_read32_checked(base + 0x13c)?;
+                if stall != u32::MAX {
+                    self.pci_write32_checked(base + 0x13c, stall & !0x800)?;
+                }
+                self.pci_write32_checked(base + 0x108, u32::MAX)?;
+                self.pci_write32_checked(base + 0x10c, 0x0080_0000)?; // NV_PPBDMA_INTR_EN_0_DEVICE (SW_METHOD)
+                self.pci_write32_checked(base + 0x148, u32::MAX)?;
+                self.pci_write32_checked(base + 0x14c, 0)?;
             }
-            self.wr32(base + 0x108, u32::MAX);
-            self.wr32(base + 0x10c, 0x0080_0000);
-            self.wr32(base + 0x148, u32::MAX);
-            self.wr32(base + 0x14c, 0);
-        }
-        let gr_intr = self.rd32(0x40_0100);
-        if gr_intr != 0 && gr_intr != u32::MAX {
-            self.wr32(0x40_0100, gr_intr);
-        }
-        self.wr32(0x40_0500, 0x0001_0001);
-        self.wr32(0x40_013c, 0xffff_ffff);
-        self.wr32(0x40_0138, 0xffff_ffff);
-        self.wr32(0x40_0130, 0xffff_ffff);
-        self.wr32(0x40_0134, 0xffff_ffff);
-        let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
-        self.wr32(0x640, mask);
-        self.wr32(0x644, 0);
-        self.wr32(0x648, 0);
-        let rem2 = self.rd32(u64::from(PMC_INTR_0)) & mask;
-        if rem2 != 0 {
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, rem2) };
+            let gr_intr = self.pci_read32_checked(0x40_0100)?;
+            if gr_intr != 0 && gr_intr != u32::MAX {
+                self.pci_write32_checked(0x40_0100, gr_intr)?;
+            }
+            self.pci_write32_checked(0x40_0500, 0x0001_0001)?; // NV_PGRAPH_FIFO access enable
+            self.pci_write32_checked(0x40_013c, 0xffff_ffff)?; // NV_PGRAPH_INTR_EN
+            self.pci_write32_checked(0x40_0138, 0xffff_ffff)?; // NV_PGRAPH_EXCEPTION_EN
+            self.pci_write32_checked(0x40_0130, 0xffff_ffff)?; // NV_PGRAPH_EXCEPTION1_EN
+            self.pci_write32_checked(0x40_0134, 0xffff_ffff)?; // NV_PGRAPH_EXCEPTION2_EN
+            // Maxwell `NV_PMC_INTR_MSK_0` (`0x640`, `_nv037759rm`): enable ONLY PFIFO + PGRAPH
+            // in PMC tree 0 (and silence trees 1/2 at `0x644`/`0x648`).
+            let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+            self.pci_write32_checked(0x640, mask)?;
+            self.pci_write32_checked(0x644, 0)?;
+            self.pci_write32_checked(0x648, 0)?;
+            let rem2 = self.pci_read32_checked(u64::from(PMC_INTR_0))? & mask;
+            if rem2 != 0 {
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, rem2) };
+                return Err(status::INVALID_STATE);
+            }
+            Ok(())
+        })();
+        if setup_ok.is_err() {
             return;
         }
         let mut raw: *mut c_void = core::ptr::null_mut();
@@ -2329,6 +2352,10 @@ impl LiveEngine {
         }
     }
 
+    #[inline]
+    fn has_retained_owned_irq(&self) -> bool {
+        !self.irq_handle.is_null() && self.irq_owned
+    }
     /// Disarms all PMC interrupts and quiesces the bound Linux IRQ handle before teardown.
     #[inline(never)]
     pub fn disarm_pgraph_irq(&mut self) {
@@ -4212,6 +4239,7 @@ impl LiveEngine {
                     dec.addr_small + u64::from(walk.small_pte_index) * 8,
                     clear_pte,
                 ) {
+                    self.record_pending_unmap_invalidation(pdb);
                     return st;
                 }
                 touched = true;
@@ -4219,11 +4247,14 @@ impl LiveEngine {
         }
         if touched {
             if let Err(st) = self.flush_bus_checked() {
+                self.record_pending_unmap_invalidation(pdb);
                 return st;
             }
             if let Err(st) = self.flush_tlb_checked(pdb) {
+                self.record_pending_unmap_invalidation(pdb);
                 return st;
             }
+            let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
         }
         status::OK
     }
@@ -4735,8 +4766,10 @@ impl LiveEngine {
         let retire_all_roots = matches!(retirement, PdRetirement::Quiesced { dest_restored: true });
         let prev_migs = self.unresolved_pd_migrations.len();
         self.unresolved_pd_migrations.retain_unordered(|m| {
-            !((retire_all_roots || m.abandoned)
-                && (covers(m.old.phys) || covers(m.new.phys) || covers(m.recovery_pde3)))
+            let old_covered = covers(m.old.phys) || covers(m.recovery_pde3);
+            let distinct_new = m.new.vidmem && m.new.phys != 0 && m.new.phys != m.old.phys;
+            let new_covered = !distinct_new || covers(m.new.phys);
+            !((retire_all_roots || m.abandoned) && old_covered && new_covered)
         });
         let prev_ext = self.external_pd_roots.len();
         self.external_pd_roots
@@ -4808,10 +4841,7 @@ impl LiveEngine {
                 .retain(|entry| entry.child_bytes != 0);
         }
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
-        if targeted_roots.is_none()
-            || (!self.pending_unmap_invalidation
-                && (cleared_target || promoted > 0 || reclaimed > 0))
-        {
+        if targeted_roots.is_none() || cleared_target || promoted > 0 || reclaimed > 0 {
             crate::uvm_interface_ffi::notify_backing_retirement();
         }
         #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
@@ -5869,13 +5899,25 @@ impl LiveEngine {
     /// Retires abandoned page directories and migrations after a checked full invalidation.
     #[inline(never)]
     fn retry_abandoned_page_directories(&mut self) -> NvStatus {
-        let Some(pdb) = self
+        let abandoned_mig = self
             .unresolved_pd_migrations
             .as_slice()
             .iter()
             .find(|m| m.abandoned)
-            .map(|m| m.old)
-            .or_else(|| self.external_pd_roots.as_slice().iter().find(|r| r.abandoned).map(|r| r.root))
+            .copied();
+        let Some((pdb, extra_new)) = abandoned_mig
+            .map(|m| {
+                let extra = (m.new.vidmem && m.new.phys != 0 && m.new.phys != m.old.phys)
+                    .then_some(m.new);
+                (m.old, extra)
+            })
+            .or_else(|| {
+                self.external_pd_roots
+                    .as_slice()
+                    .iter()
+                    .find(|r| r.abandoned)
+                    .map(|r| (r.root, None))
+            })
         else {
             return status::OK;
         };
@@ -5888,7 +5930,17 @@ impl LiveEngine {
         if let Err(st) = self.flush_tlb_for_root_checked(pdb) {
             return st;
         }
-        let _ = self.on_root_invalidation_confirmed(&[pdb.phys], PdRetirement::AbandonedOnly);
+        let mut extra_phys = 0u64;
+        if self.arch_mode.is_maxwell() {
+            if let Some(new_root) = extra_new {
+                if let Err(st) = self.flush_tlb_for_root_checked(new_root) {
+                    return st;
+                }
+                extra_phys = new_root.phys;
+            }
+        }
+        let _ =
+            self.on_root_invalidation_confirmed(&[pdb.phys, extra_phys], PdRetirement::AbandonedOnly);
         status::OK
     }
 
@@ -5937,10 +5989,27 @@ impl LiveEngine {
             }
         }
         if root.phys != 0 {
+            let first_mig_new = self
+                .unresolved_pd_migrations
+                .as_slice()
+                .first()
+                .and_then(|m| {
+                    (m.old == root && m.new.vidmem && m.new.phys != 0 && m.new.phys != m.old.phys)
+                        .then_some(m.new)
+                });
             for _ in 0..3 {
                 if self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok() {
+                    let mut extra_phys = 0u64;
+                    if self.arch_mode.is_maxwell() {
+                        if let Some(new_root) = first_mig_new {
+                            if self.flush_tlb_for_root_checked(new_root).is_err() {
+                                continue;
+                            }
+                            extra_phys = new_root.phys;
+                        }
+                    }
                     self.on_root_invalidation_confirmed(
-                        &[root.phys],
+                        &[root.phys, extra_phys],
                         PdRetirement::Quiesced { dest_restored: true },
                     );
                     self.release_empty_pte_restore_capacity();
@@ -5949,36 +6018,74 @@ impl LiveEngine {
             }
             if self.arch_mode.is_maxwell() {
                 for _ in 0..64 {
-                    let next_root = self
+                    let next_pair = self
                         .unresolved_pd_migrations
                         .as_slice()
                         .first()
-                        .map(|m| m.old)
-                        .or_else(|| self.external_pd_roots.as_slice().first().map(|r| r.root))
+                        .map(|m| {
+                            let extra = (m.new.vidmem
+                                && m.new.phys != 0
+                                && m.new.phys != m.old.phys)
+                                .then_some(m.new);
+                            (m.old, extra)
+                        })
+                        .or_else(|| {
+                            self.external_pd_roots
+                                .as_slice()
+                                .first()
+                                .map(|r| (r.root, None))
+                        })
                         .or_else(|| {
                             self.failed_pte_restores
                                 .iter()
                                 .find(|r| r.state == PteRecoveryState::AwaitingInvalidation)
-                                .map(|r| self.tlb_root(r.pdb))
+                                .map(|r| (self.tlb_root(r.pdb), None))
                         })
                         .or_else(|| {
                             (self.pending_unmap_invalidation_pdb != 0)
-                                .then(|| self.tlb_root(self.pending_unmap_invalidation_pdb))
+                                .then(|| (self.tlb_root(self.pending_unmap_invalidation_pdb), None))
                         });
-                    let Some(next) = next_root else {
+                    let Some((next, extra_new)) = next_pair else {
                         break;
                     };
-                    if next.phys == 0 || next.phys == root.phys {
+                    if next.phys == 0 {
                         break;
                     }
-                    if self.flush_bus_checked().is_ok()
+                    let mut extra_phys = 0u64;
+                    let ok = self.flush_bus_checked().is_ok()
                         && self.flush_tlb_for_root_checked(next).is_ok()
-                    {
+                        && match extra_new {
+                            Some(nr) => {
+                                if self.flush_tlb_for_root_checked(nr).is_ok() {
+                                    extra_phys = nr.phys;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            None => true,
+                        };
+                    if ok {
+                        let before = (
+                            self.unresolved_pd_migrations.len(),
+                            self.external_pd_roots.len(),
+                            self.failed_pte_restores.len(),
+                            self.pending_unmap_invalidation_pdb,
+                        );
                         self.on_root_invalidation_confirmed(
-                            &[next.phys],
+                            &[next.phys, extra_phys],
                             PdRetirement::Quiesced { dest_restored: true },
                         );
                         self.release_empty_pte_restore_capacity();
+                        let after = (
+                            self.unresolved_pd_migrations.len(),
+                            self.external_pd_roots.len(),
+                            self.failed_pte_restores.len(),
+                            self.pending_unmap_invalidation_pdb,
+                        );
+                        if after == before {
+                            break;
+                        }
                     } else {
                         break;
                     }
@@ -8666,6 +8773,9 @@ impl LiveEngine {
         self.pt_quiescence_unconfirmed()
             || self.has_pascal_userd_bar1()
             || self.has_bar1_pinned_vram()
+            || self.has_retained_owned_irq()
+            || !self.sysmem_flush_cpu.is_null()
+            || !self.sysmem_flush_dev.is_null()
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -8673,6 +8783,9 @@ impl LiveEngine {
         if !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
+            && !self.has_retained_owned_irq()
+            && self.sysmem_flush_cpu.is_null()
+            && self.sysmem_flush_dev.is_null()
         {
             return true;
         }
@@ -8891,18 +9004,24 @@ impl LiveEngine {
             self.bar2_hidden_next = 0;
         }
         self.disarm_pgraph_irq();
-        if (!self.sysmem_flush_cpu.is_null() || !self.sysmem_flush_dev.is_null()) && quiesced {
-            if !self.pci.is_null() {
-                self.wr32(0x10_0c10, 0);
-                let _ = self.rd32(0x10_0c10);
+        let irq_clean = !self.has_retained_owned_irq();
+        let mut sysmem_flush_clean = true;
+        if !self.sysmem_flush_cpu.is_null() || !self.sysmem_flush_dev.is_null() {
+            let clear_confirmed = quiesced
+                && (self.pci.is_null()
+                    || (self.pci_write32_checked(0x10_0c10, 0).is_ok()
+                        && self.pci_read32_checked(0x10_0c10).is_ok_and(|v| v == 0)));
+            if clear_confirmed {
+                let dev = self.sysmem_flush_dev;
+                let cpu = self.sysmem_flush_cpu;
+                let phys = self.sysmem_flush_phys;
+                self.sysmem_flush_dev = core::ptr::null_mut();
+                self.sysmem_flush_cpu = core::ptr::null_mut();
+                self.sysmem_flush_phys = 0;
+                unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+            } else {
+                sysmem_flush_clean = false;
             }
-            let dev = self.sysmem_flush_dev;
-            let cpu = self.sysmem_flush_cpu;
-            let phys = self.sysmem_flush_phys;
-            self.sysmem_flush_dev = core::ptr::null_mut();
-            self.sysmem_flush_cpu = core::ptr::null_mut();
-            self.sysmem_flush_phys = 0;
-            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
         }
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
@@ -9035,7 +9154,11 @@ impl LiveEngine {
             && self.unresolved_pd_migrations.is_empty()
             && self.external_pd_roots.is_empty()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
-        let hw_clean = quiesced && gv100_bar1_clean && bar2_method_bufs_clean;
+        let hw_clean = quiesced
+            && gv100_bar1_clean
+            && bar2_method_bufs_clean
+            && irq_clean
+            && sysmem_flush_clean;
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
             if !self.pci.is_null() {
@@ -9050,7 +9173,9 @@ impl LiveEngine {
                         .saturating_add(usize::from(!runlist_clean))
                         .saturating_add(usize::from(!gr_idle_clean))
                         .saturating_add(usize::from(!gv100_bar1_clean))
-                        .saturating_add(usize::from(!bar2_method_bufs_clean)) as u32;
+                        .saturating_add(usize::from(!bar2_method_bufs_clean))
+                        .saturating_add(usize::from(!irq_clean))
+                        .saturating_add(usize::from(!sysmem_flush_clean)) as u32;
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
                 }
@@ -11649,20 +11774,22 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn default_timeslice_us(&self, _gpu: u32) -> u64 {
+        if self.arch_mode.is_maxwell() {
+            16_384
+        } else {
+            1024
+        }
+    }
+
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
         let tsg_id = header[2] & 0xfff;
         let st = if self.arch_mode.is_legacy_8b_runlist() {
             let tsg_len = (header[1] & 0xff) as u8;
-            let (req_scale, req_timeout) = (
+            let (ts_scale, ts_timeout) = (
                 ((header[0] >> 16) & 0xf) as u8,
                 ((header[0] >> 24) & 0xff) as u8,
             );
-            let (ts_scale, ts_timeout) =
-                if self.arch_mode.is_maxwell() && req_scale == 0 && req_timeout == 0 {
-                    (7u8, 0x80u8)
-                } else {
-                    (req_scale, req_timeout)
-                };
             let words = if self.arch_mode.is_pascal() {
                 let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
                     return status::INVALID_ARGUMENT;
@@ -14379,6 +14506,11 @@ impl Engine for LiveEnginePool {
     fn runlist_max_entries(&self, gpu: u32) -> usize {
         self.by_gpu(gpu)
             .map_or(0x2_0000 / 16, |e| e.runlist_max_entries(gpu))
+    }
+
+    fn default_timeslice_us(&self, gpu: u32) -> u64 {
+        self.by_gpu(gpu)
+            .map_or(1024, |e| e.default_timeslice_us(gpu))
     }
 
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {

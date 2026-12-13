@@ -2648,29 +2648,54 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
         return Ok(());
     }
 
-    // DMEM queue transport (GM200 `0x114f668`): parse `pmu_init` INIT message, advance MSGQ_TAIL,
-    // and send `UNIT_ACR` region + FECS + GPCCS bootstrap RPCs over CMDQ0 (`0x10a4a0`).
+    // DMEM queue transport (GM200 `0x114f668`): validate `pmu_init::decode` framing, status,
+    // and DMEM queue/pool bounds BEFORE advancing MSGQ_TAIL or issuing `UNIT_ACR` RPCs.
     let mut hdr = [0u8; 64];
     gm200_pmu_read_dmem(guard, tail, &mut hdr)?;
     let init_len = u32::from(hdr[1]);
-    if hdr[0] != pmu_fbq::UNIT_INIT || init_len < 0x27 {
+    if hdr[0] != pmu_fbq::UNIT_INIT || init_len < 0x27 || init_len > 64 {
         return Err(-5);
     }
-    let next_tail = tail + ((init_len + 3) & !3);
-    guard.write(pmu_fbq::MSGQ_TAIL, next_tail)?;
-    let _ = guard.write(0x10_a004, 0x40);
+    if hdr[6] != 0 || hdr[0x26] != 0 {
+        return Err(-5);
+    }
     // `pmu_init::decode` layout (payload starts at `hdr[4..]`):
     // +0x10 (hdr[0x14]): q0_size, +0x12 (hdr[0x16]): q1_size, +0x14 (hdr[0x18]): msgq_size,
-    // +0x18 (hdr[0x1c]): q_base,  +0x1c (hdr[0x20]): dmem_pool_off.
+    // +0x18 (hdr[0x1c]): q_base,  +0x1c (hdr[0x20]): dmem_pool_off, +0x1e (hdr[0x22]): pool_bytes.
     let q0_size = u32::from(u16::from_le_bytes([hdr[0x14], hdr[0x15]]));
     let q1_size = u32::from(u16::from_le_bytes([hdr[0x16], hdr[0x17]]));
     let msgq_size = u32::from(u16::from_le_bytes([hdr[0x18], hdr[0x19]]));
     let q_base = u32::from(u16::from_le_bytes([hdr[0x1c], hdr[0x1d]]));
     let pool_off = u32::from(u16::from_le_bytes([hdr[0x20], hdr[0x21]]));
+    let pool_bytes = u32::from(u16::from_le_bytes([hdr[0x22], hdr[0x23]]));
+    let dmem_limit = dmem_bytes.min(0x1_0000);
+    if q0_size == 0
+        || msgq_size == 0
+        || (q0_size & 3) != 0
+        || (q1_size & 3) != 0
+        || (msgq_size & 3) != 0
+    {
+        return Err(-5);
+    }
     let cmdq_off = q_base;
-    let cmdq_end = cmdq_off + q0_size;
-    let msgq_off = q_base + q0_size + q1_size;
-    let msgq_end = msgq_off + msgq_size;
+    let cmdq_end = cmdq_off.checked_add(q0_size).ok_or(-5)?;
+    let msgq_off = cmdq_end.checked_add(q1_size).ok_or(-5)?;
+    let msgq_end = msgq_off.checked_add(msgq_size).ok_or(-5)?;
+    if msgq_end > dmem_limit {
+        return Err(-5);
+    }
+    let pool_end = pool_off.checked_add(pool_bytes).ok_or(-5)?;
+    if pool_end > dmem_bytes || (pool_bytes != 0 && pool_off < msgq_end && pool_end > cmdq_off) {
+        return Err(-5);
+    }
+    let adv = (init_len + 3) & !3;
+    let next_tail = if tail >= msgq_off && tail.checked_add(adv).is_some_and(|e| e < msgq_end) {
+        tail + adv
+    } else {
+        msgq_off
+    };
+    guard.write(pmu_fbq::MSGQ_TAIL, next_tail)?;
+    let _ = guard.write(0x10_a004, 0x40);
 
     let _ = gm200_pmu_dmem_rpc(
         guard,
@@ -2904,7 +2929,7 @@ fn gm200_boot_acr_and_fecs(
     let pmu_pl = pmu_entry.place(cursor).map_err(|_| -22)?;
     let fecs_pl = fecs_entry.place(pmu_pl.next_offset).map_err(|_| -22)?;
     let gpccs_pl = gpccs_entry.place(fecs_pl.next_offset).map_err(|_| -22)?;
-    let total_blob = ((gpccs_pl.next_offset + 0xfff) & !0xfff) as usize;
+    let total_blob = (gpccs_pl.next_offset.checked_add(0xfff).ok_or(-22)? & !0xfff) as usize;
     if total_blob > scratch.wpr_blob.len() || total_blob > GM200_WPR1_BYTES as usize {
         return Err(-12);
     }

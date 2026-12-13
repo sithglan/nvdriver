@@ -439,6 +439,12 @@ pub trait Engine {
         Table::<DefaultAlloc>::MAX_RUNLIST_ENTRIES
     }
 
+    /// Default TSG timeslice in microseconds for `gpu` (1024 us on Pascal+/Volta,
+    /// 16384 us = `128 << 7` on Maxwell).
+    fn default_timeslice_us(&self, _gpu: u32) -> u64 {
+        DEFAULT_TIMESLICE_US
+    }
+
     /// One 16-byte TSG header: `[TYPE | SCALE << 16 | TIMEOUT << 24, length, tsgid, 0]`
     /// (0x80030001 for the default timeslice and one channel). BAR2 write. Level 6.
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus;
@@ -1799,7 +1805,7 @@ impl<A: RmAlloc> Table<A> {
             unique_id,
             runlist,
             runlist_assigned: false,
-            timeslice_us: DEFAULT_TIMESLICE_US,
+            timeslice_us: engine.default_timeslice_us(request.gpu),
             interleave_level: 1, // NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM
             legacy: false,
             subcontexts: 0,
