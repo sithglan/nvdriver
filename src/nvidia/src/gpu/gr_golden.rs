@@ -77,10 +77,21 @@ pub struct GlobalCtxBuffers {
     pub attrib_cb_size: u32,
 }
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
+
+/// `fecs_bind` mailbox handshake probes, read out by the kernel bringup notes.
+pub static BIND_MB_FIRST: AtomicU32 = AtomicU32::new(0);
+pub static BIND_MB_LAST: AtomicU32 = AtomicU32::new(0);
+pub static BIND_POLLS: AtomicU32 = AtomicU32::new(0);
+/// Falcon MAILBOX0 (`base + 0x040`). `FECS_MAILBOX0` (0x409800) is inside the DMEM aperture,
+/// so on Maxwell2 the status may be deposited here instead.
+pub static BIND_ALT_FIRST: AtomicU32 = AtomicU32::new(0);
+pub static BIND_ALT_LAST: AtomicU32 = AtomicU32::new(0);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
 
-pub(crate) const MAX_POLLS: u32 = 200_000;
+pub(crate) const MAX_POLLS: u32 = 2_000_000; // 2000 ms at 1 us per poll, as nouveau
 
 /// Netlist regions and floorsweep geometry replayed by `_nv033275rm` + `_nv033195rm`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -281,19 +292,42 @@ pub fn fecs_bind_with_aperture<I: Io>(
     aperture: Aperture,
 ) -> NvStatus {
     let inst_word = inst_block_word(inst_block_phys, aperture);
-    io.write32(FECS_MAILBOX0_CLEAR, 0x30);
+    // nouveau `gf100_gr_fecs_bind_pointer`: clear status bits 4:5 of 0x409800 itself; the old
+    // code wrote 0x30 to a different register (0x409840) and then compared for equality.
+    let stat = io.read32(FECS_MAILBOX0);
+    io.write32(FECS_MAILBOX0, stat & !0x30);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
+    let mut first = true;
+    let mut alt_first = true;
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
+        if first {
+            BIND_MB_FIRST.store(mb0, Ordering::Relaxed);
+            first = false;
+        }
+        BIND_MB_LAST.store(mb0, Ordering::Relaxed);
+        BIND_POLLS.fetch_add(1, Ordering::Relaxed);
+        let alt = io.read32(0x40_9040);
+        if alt_first {
+            BIND_ALT_FIRST.store(alt, Ordering::Relaxed);
+            alt_first = false;
+        }
+        BIND_ALT_LAST.store(alt, Ordering::Relaxed);
+        if alt & 0x20 != 0 {
+            return GENERIC;
+        }
+        if alt & 0x10 != 0 {
+            return NvStatus::OK;
+        }
         if is_pri_error(mb0) {
             return TIMEOUT;
         }
-        if mb0 == 0x10 {
-            return NvStatus::OK;
-        }
-        if mb0 == 0x21 {
+        if mb0 & 0x20 != 0 {
             return GENERIC;
+        }
+        if mb0 & 0x10 != 0 {
+            return NvStatus::OK;
         }
         io.delay_us(1);
     }
@@ -315,7 +349,9 @@ pub fn fecs_save_with_aperture<I: Io>(
     method: u32,
 ) -> NvStatus {
     let inst_word = inst_block_word(inst_block_phys, aperture);
-    io.write32(FECS_MAILBOX0_CLEAR, 0x03);
+    // nouveau `gf100_gr_fecs_wfi_golden_save`: clear status bits 0:1 of 0x409800.
+    let stat = io.read32(FECS_MAILBOX0);
+    io.write32(FECS_MAILBOX0, stat & !0x3);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, method);
     for _ in 0..MAX_POLLS {
@@ -323,11 +359,11 @@ pub fn fecs_save_with_aperture<I: Io>(
         if is_pri_error(mb0) {
             return TIMEOUT;
         }
-        if mb0 == 0x01 {
-            return NvStatus::OK;
-        }
-        if mb0 == 0x02 {
+        if mb0 & 0x02 != 0 {
             return GENERIC;
+        }
+        if mb0 & 0x01 != 0 {
+            return NvStatus::OK;
         }
         io.delay_us(1);
     }

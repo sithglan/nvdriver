@@ -6952,6 +6952,26 @@ impl LiveEngine {
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
+                        unsafe {
+                            nv_rs_bringup_note(
+                                pci,
+                                0x474f_0005,
+                                nv_rs_core::gpu::gr_golden::BIND_MB_FIRST
+                                    .load(core::sync::atomic::Ordering::Relaxed),
+                            );
+                            nv_rs_bringup_note(
+                                pci,
+                                0x474f_0006,
+                                nv_rs_core::gpu::gr_golden::BIND_MB_LAST
+                                    .load(core::sync::atomic::Ordering::Relaxed),
+                            );
+                            nv_rs_bringup_note(
+                                pci,
+                                0x474f_0007,
+                                nv_rs_core::gpu::gr_golden::BIND_POLLS
+                                    .load(core::sync::atomic::Ordering::Relaxed),
+                            );
+                        }
                     }
                     golden_ok = out.status == NvStatus::OK;
                 }
@@ -7084,6 +7104,38 @@ impl LiveEngine {
             nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STEP, out.step);
             nv_rs_bringup_note(self.pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
             nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STAT, out.gr_status);
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0005,
+                    nv_rs_core::gpu::gr_golden::BIND_MB_FIRST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0006,
+                    nv_rs_core::gpu::gr_golden::BIND_MB_LAST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0008,
+                    nv_rs_core::gpu::gr_golden::BIND_ALT_FIRST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0009,
+                    nv_rs_core::gpu::gr_golden::BIND_ALT_LAST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0007,
+                    nv_rs_core::gpu::gr_golden::BIND_POLLS
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+            }
         }
         // Diagnostic: check whether PRAMIN reads stale DRAM before `NV_UFLUSH_L2_FLUSH_DIRTY`.
         self.flush_l2_and_bus();
