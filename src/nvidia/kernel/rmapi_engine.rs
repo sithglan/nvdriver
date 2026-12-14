@@ -4232,6 +4232,92 @@ impl LiveEngine {
         err_st
     }
 
+    /// Maps `bytes` of VRAM at `va_base` into a Maxwell v1 page directory with **big pages**
+    /// (`big_page_shift` 16 = 64 KiB), filling both halves of each dual PDE. The ctxsw engine
+    /// selects the big half whenever the VASpace declares 64 KiB big pages (`_nv040836rm` bit
+    /// 11, `supports_per_vas_big_page` for GM200-class), and a walk that finds only the small
+    /// half has no valid entry. Big PTEs carry the same attributes as the small ones.
+    #[inline(never)]
+    fn map_v1_big_pages_in_pdb(
+        &mut self,
+        pdb: u64,
+        va_base: u64,
+        bytes: u64,
+        big_page_shift: u8,
+        phys_base: u64,
+    ) -> NvStatus {
+        if !self.active || self.pci.is_null() || pdb == 0 {
+            return status::INVALID_STATE;
+        }
+        if bytes == 0 {
+            return status::OK;
+        }
+        let page_size = 1u64 << big_page_shift;
+        if (va_base & (page_size - 1)) != 0 || (phys_base & (page_size - 1)) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let pages = bytes.div_ceil(page_size);
+        for p in 0..pages {
+            let va = va_base + p * page_size;
+            let Ok(walk) = mmu_v1::walk_va(va, big_page_shift) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+            let Ok(raw_pde) = self.uvm_read_pde_checked(pde_addr) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            let pt_big = if dec.aperture_big == mmu_v1::PdeAperture::VideoMemory
+                && dec.addr_big != 0
+            {
+                dec.addr_big
+            } else {
+                let Some(pt) = self.alloc_v1_128k() else {
+                    return status::NO_MEMORY;
+                };
+                if self.pramin_zero_checked(pt, 0x2_0000).is_err() {
+                    self.free_v1_128k_block(pt);
+                    return status::NO_MEMORY;
+                }
+                let mut next = dec;
+                next.aperture_big = mmu_v1::PdeAperture::VideoMemory;
+                next.size = mmu_v1::PdeSize::Full;
+                next.addr_big = pt;
+                next.vol_big = false;
+                if self
+                    .pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next))
+                    .is_err()
+                {
+                    return status::INVALID_ARGUMENT;
+                }
+                pt
+            };
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: false,
+                encrypted: false,
+                phys_addr: phys_base + p * page_size,
+                peer_id: 0,
+                volatile: false,
+                aperture: mmu_v1::PteAperture::VideoMemory,
+                lock: false,
+                kind: 0,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            });
+            let pte_addr = pt_big + u64::from(walk.big_pte_index) * 8;
+            if self.pramin_write64_checked(pte_addr, pte).is_err() {
+                return status::INVALID_ARGUMENT;
+            }
+        }
+        if let Err(st) = self.flush_bus_checked() {
+            return st;
+        }
+        self.flush_tlb_checked(pdb).err().unwrap_or(status::OK)
+    }
+
     /// Clears (or restores Maxwell2 sparse PTE `VOL=1, VALID=0`) 4 KiB PTEs covering
     /// `[va_base, va_base + ceil_4k(size))` in a Maxwell MMU v1 page directory.
     #[inline(never)]
@@ -7052,6 +7138,20 @@ impl LiveEngine {
             }
         }
 
+        // The same window in the **big** half of the dual PDEs. GM204 declares 64 KiB big pages
+        // (`_nv040836rm` bit 11, `supports_per_vas_big_page`), so a ctxsw walk can select the big
+        // half; with only `aperture_small` populated that walk finds an invalid entry and the
+        // bind faults. Map the golden image window with 64 KiB big pages as well.
+        let image_va = MAXWELL_GOLDEN_CTX_VA + MAXWELL_GOLDEN_IMAGE_OFFSET;
+        let image_pa = ctx_vram + MAXWELL_GOLDEN_IMAGE_OFFSET;
+        let image_bytes = (ctx_size - MAXWELL_GOLDEN_IMAGE_OFFSET).div_ceil(0x1_0000) * 0x1_0000;
+        let big_status =
+            self.map_v1_big_pages_in_pdb(pdb, image_va, image_bytes, 16, image_pa);
+        unsafe { nv_rs_bringup_note(self.pci, 0x474f_0061, big_status.0) };
+        if big_status != status::OK {
+            return None;
+        }
+
         // Maxwell2 (`GM200`) instance block (`_nv040836rm`): `gf100_vmm_join_` writes the v1
         // page-directory address **unshifted and without a valid bit** (`nvkm_wo64(inst, 0x0200,
         // pd->addr | aperture)`), and the VA limit at `0x0208` (`limit - 1`, high word `0x20c`).
@@ -7091,10 +7191,24 @@ impl LiveEngine {
 
         let pdb_lo = (pdb as u32) & !0xfff;
         let pdb_hi = ((pdb >> 32) as u32) & 0xff;
-        self.pramin_write32(scratch_inst + 0x200, pdb_lo);
-        self.pramin_write32(scratch_inst + 0x204, pdb_hi);
-        self.pramin_write32(scratch_inst + 0x208, 0xffff_ffff);
-        self.pramin_write32(scratch_inst + 0x20c, 0x0000_00ff);
+        // Exact `_nv040836rm` via the stock encoder: GM204 declares per-VASpace 64 KiB big pages,
+        // so bit 11 is set alongside `va_limit - 1` at `0x208`.
+        let pdb_words = mmu_v1::encode_inst_pdb(
+            ChipId::Gm204,
+            pdb,
+            mmu_v1::PdeAperture::VideoMemory,
+            false,
+            true,
+            0,
+            1u64 << 40,
+        );
+        self.pramin_write32(scratch_inst + 0x200, pdb_words.word_200);
+        self.pramin_write32(scratch_inst + 0x204, pdb_words.word_204);
+        self.pramin_write32(scratch_inst + 0x208, pdb_words.va_limit_208 as u32);
+        self.pramin_write32(
+            scratch_inst + 0x20c,
+            (pdb_words.va_limit_208 >> 32) as u32,
+        );
 
         // `gf100_grctx_generate` names the golden image at `ctx->addr + CB_RESERVED`, not at
         // the allocation base: the instance block's WFI pointer must land after the reserved
@@ -7171,7 +7285,9 @@ impl LiveEngine {
         // image at `ctx + CB_RESERVED` from the instance block. The image is copied back into
         // `gr_ctx_vram` after the save so the launch path still reads it at offset 0.
         let ctx_region_bytes = MAXWELL_GOLDEN_IMAGE_OFFSET + main_sz;
-        let Some(ctx_region) = self.alloc_vram(ctx_region_bytes, 0x1000) else {
+        // 64 KiB aligned: the golden image inside the region is mapped with 64 KiB big pages, and
+        // both the VA and the physical address of every big page must be big-page aligned.
+        let Some(ctx_region) = self.alloc_vram(ctx_region_bytes, 0x1_0000) else {
             return false;
         };
         self.pramin_zero(ctx_region, ctx_region_bytes);
