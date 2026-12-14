@@ -315,15 +315,55 @@ fn requested_alignment(params: &Params) -> u64 {
     }
 }
 
+/// Architecture tier for PTE kind selection (`memmgrChooseKindZ_{GM107,GM200,TU102}`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PteArch {
+    /// Pre-GM200 (Kepler / GM107): pre-Turing Z/S kinds without `NV_MMU_PTE_KIND_S8` (`0x2a`).
+    PreGm200,
+    /// GM200 / Pascal / Volta: pre-Turing Z/S kinds including `NV_MMU_PTE_KIND_S8` (`0x2a`).
+    Gm200ToVolta,
+    /// Turing and newer: unified Turing Z/S and generic-memory PTE kinds.
+    TuringPlus,
+}
+
+impl PteArch {
+    pub const fn from_arch(arch: u32, is_gv100: bool) -> Self {
+        if !is_gv100 && arch >= 0x160 {
+            Self::TuringPlus
+        } else if is_gv100 || arch >= 0x120 {
+            Self::Gm200ToVolta
+        } else {
+            Self::PreGm200
+        }
+    }
+
+    pub const fn from_turing_plus(turing_plus: bool) -> Self {
+        if turing_plus {
+            Self::TuringPlus
+        } else {
+            Self::Gm200ToVolta
+        }
+    }
+
+    pub const fn turing_plus(self) -> bool {
+        matches!(self, Self::TuringPlus)
+    }
+
+    pub const fn supports_s8_kind(self) -> bool {
+        matches!(self, Self::Gm200ToVolta)
+    }
+}
+
 /// The attribute work of `memmgrAllocResources` and `memmgrAllocHal_GM107` for a request
 /// without compression: type range, LOCATION and page-size write-back, alignment, the
 /// GPU-cacheable default and the ZBC preference. Returns (page size, alignment).
 fn resources_for_arch(
     params: &mut Params,
     space: Space,
-    turing_plus: bool,
+    arch: PteArch,
     backing_is_system: bool,
 ) -> Result<(u64, u64), NvStatus> {
+    let turing_plus = arch.turing_plus();
     // On pre-Turing (GV100), a depth surface (type 1) needs a valid depth bit-width
     // (`NVOS32_ATTR_DEPTH` in 1..=6, rejecting UNKNOWN=0 and invalid encoding 7; Z24S8 is 4).
     // On Turing+ (`memmgrChooseKindZ_TU102`), depth (1) and stencil (16) select a Turing Z/S PTE
@@ -450,7 +490,11 @@ fn resources_for_arch(
         let zformat = (params.attr >> 18) & 1;
         let zspacking = (params.attr >> 19) & 7;
         let zkind = if zspacking == 0 && depth == 1 {
-            0x2a // NV_MMU_PTE_KIND_S8 (`_nv043841rm` GM200+)
+            if arch.supports_s8_kind() {
+                0x2a // NV_MMU_PTE_KIND_S8 (`_nv043841rm` GM200+)
+            } else {
+                0 // GM107 has no `NV_MMU_PTE_KIND_S8` (`_nv043840rm` returns `INVALID`)
+            }
         } else if zformat == 0 {
             match zspacking {
                 0 | 3 => 0x46, // NV_MMU_PTE_KIND_Z24S8
@@ -1246,7 +1290,14 @@ pub fn video(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request::<DefaultAlloc>(&mut params, region, None, Some(used), None, false);
+    let result = video_request::<DefaultAlloc>(
+        &mut params,
+        region,
+        None,
+        Some(used),
+        None,
+        PteArch::Gm200ToVolta,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -1277,7 +1328,7 @@ pub fn video_sorted_for_arch(
         Some(sorted_used),
         None,
         None,
-        turing_plus,
+        PteArch::from_turing_plus(turing_plus),
     );
     if result.is_ok() {
         params.write(block);
@@ -1291,7 +1342,7 @@ fn video_request<A: RmAlloc>(
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     mut scatters: Option<&mut Slab<ScatterSegment, 0, A>>,
-    turing_plus: bool,
+    arch: PteArch,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1533,7 +1584,7 @@ fn video_request<A: RmAlloc>(
     params.set_physicality(granted_physicality);
     // memmgrAllocResources and vidmemAllocResources; release scatter segments on any failure.
     let finalize = (|| -> Result<u64, NvStatus> {
-        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, false)?;
+        let (page, _) = resources_for_arch(params, Space::Framebuffer, arch, false)?;
         if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -1664,6 +1715,10 @@ pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
 }
 
 pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, NvStatus> {
+    system_for_pte_arch(block, PteArch::from_turing_plus(turing_plus))
+}
+
+pub fn system_for_pte_arch(block: &mut [u8], arch: PteArch) -> Result<System, NvStatus> {
     let mut params = Params::read(block);
     validate(&mut params)?;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1677,7 +1732,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
     } else {
         Space::System
     };
-    let (page, _) = resources_for_arch(&mut params, space, turing_plus, true)?;
+    let (page, _) = resources_for_arch(&mut params, space, arch, true)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -1735,7 +1790,14 @@ pub fn virtual_memory(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
-    let result = virtual_request(&mut params, heap, None, Some(used), None, false);
+    let result = virtual_request(
+        &mut params,
+        heap,
+        None,
+        Some(used),
+        None,
+        PteArch::Gm200ToVolta,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -1759,6 +1821,22 @@ pub fn virtual_memory_sorted_for_arch(
     server_reserved: Option<Extent>,
     turing_plus: bool,
 ) -> Result<Option<Extent>, NvStatus> {
+    virtual_memory_sorted_for_pte_arch(
+        block,
+        heap,
+        sorted_used,
+        server_reserved,
+        PteArch::from_turing_plus(turing_plus),
+    )
+}
+
+pub fn virtual_memory_sorted_for_pte_arch(
+    block: &mut [u8],
+    heap: &Heap,
+    sorted_used: &[Extent],
+    server_reserved: Option<Extent>,
+    arch: PteArch,
+) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
     let result = virtual_request(
         &mut params,
@@ -1766,7 +1844,7 @@ pub fn virtual_memory_sorted_for_arch(
         Some(sorted_used),
         None,
         server_reserved,
-        turing_plus,
+        arch,
     );
     if result.is_ok() {
         params.write(block);
@@ -1800,7 +1878,7 @@ fn virtual_request(
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     server_reserved: Option<Extent>,
-    turing_plus: bool,
+    arch: PteArch,
 ) -> Result<Option<Extent>, NvStatus> {
     validate(params)?;
     if params.flags & FLAG_VIRTUAL == 0 {
@@ -1808,7 +1886,7 @@ fn virtual_request(
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, false)?;
+    let (page, align) = resources_for_arch(params, Space::Virtual, arch, false)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }
@@ -3268,7 +3346,7 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         occupied: &[Extent],
         scatter_segments: &mut Slab<ScatterSegment, 0, A>,
-        turing_plus: bool,
+        arch: PteArch,
     ) -> Result<Video, NvStatus> {
         let mut params = Params::read(block);
         let result = video_request(
@@ -3277,7 +3355,7 @@ impl<A: RmAlloc> Table<A> {
             Some(occupied),
             None,
             Some(scatter_segments),
-            turing_plus,
+            arch,
         );
         if result.is_ok() {
             params.write(block);
@@ -3303,13 +3381,22 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        self.video_alloc_for_pte_arch(gpu, block, region, PteArch::from_turing_plus(turing_plus))
+    }
+    pub fn video_alloc_for_pte_arch(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        arch: PteArch,
+    ) -> Result<Video, NvStatus> {
         self.ensure_video_cache(gpu)?;
         Self::video_alloc_from_extents(
             block,
             region,
             &self.video_cache.as_slice()[..self.video_cache_len],
             &mut self.scatter_segments,
-            turing_plus,
+            arch,
         )
     }
     /// Architecture-aware [`Self::video_alloc`] that first retries any deferred dynamic BAR1
@@ -3324,9 +3411,26 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        self.video_alloc_for_pte_arch_with_engine(
+            engine,
+            gpu,
+            block,
+            region,
+            PteArch::from_turing_plus(turing_plus),
+        )
+    }
+    #[inline(never)]
+    pub fn video_alloc_for_pte_arch_with_engine(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        arch: PteArch,
+    ) -> Result<Video, NvStatus> {
         engine.retry_bar1_pending_unmaps(gpu);
         if !engine.has_bar1_pinned_vram(gpu) {
-            return self.video_alloc_for_arch(gpu, block, region, turing_plus);
+            return self.video_alloc_for_pte_arch(gpu, block, region, arch);
         }
         let merged_len = self.collect_occupied_with_engine(engine, gpu)?;
         Self::video_alloc_from_extents(
@@ -3334,7 +3438,7 @@ impl<A: RmAlloc> Table<A> {
             region,
             &self.scratch.as_slice()[..merged_len],
             &mut self.scatter_segments,
-            turing_plus,
+            arch,
         )
     }
     /// Allocates a virtual-memory extent in O(N log N) using `self.scratch`.
@@ -3622,6 +3726,30 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
         hw_space: Option<(u32, u64, u64)>,
         same_space: impl Fn(u32, u32, u32, u32) -> bool,
+        push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved_matching_for_pte_arch_with_pending(
+            block,
+            heap,
+            reserved,
+            extra_reserved,
+            PteArch::from_turing_plus(turing_plus),
+            hw_space,
+            same_space,
+            push_pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn virtual_alloc_reserved_matching_for_pte_arch_with_pending(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
+        arch: PteArch,
+        hw_space: Option<(u32, u64, u64)>,
+        same_space: impl Fn(u32, u32, u32, u32) -> bool,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
@@ -3680,12 +3808,12 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted_for_arch(
+        virtual_memory_sorted_for_pte_arch(
             block,
             heap,
             &self.scratch.as_slice()[..merged_len],
             reserved,
-            turing_plus,
+            arch,
         )
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
@@ -4648,7 +4776,12 @@ pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
         1 => PAGE_4K,
         2 => PAGE_64K,
         3 => PAGE_2M,
-        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, false) {
+        _ => match resources_for_arch(
+            &mut params,
+            Space::Virtual,
+            PteArch::from_turing_plus(turing_plus),
+            false,
+        ) {
             Ok((PAGE_2M, _)) => PAGE_2M,
             _ => PAGE_64K,
         },
@@ -4904,7 +5037,7 @@ mod tests {
                 space: 0,
                 internal: 0,
             };
-            let res = resources_for_arch(&mut p, Space::Framebuffer, false, false);
+            let res = resources_for_arch(&mut p, Space::Framebuffer, PteArch::Gm200ToVolta, false);
             assert!(
                 res.is_ok(),
                 "depth={depth} zf={zformat} zs={zspacking}: {res:?}"
@@ -4914,6 +5047,43 @@ mod tests {
                 "depth={depth} zf={zformat} zs={zspacking}"
             );
         }
+        // GM107 (`PreGm200`) does not define `NV_MMU_PTE_KIND_S8` (`0x2a`); it rejects
+        // `depth == 1 && zspacking == 0` while still accepting GM107 Z/S kinds like `Z24S8`.
+        let mut s8_gm107 = Params {
+            owner: 1,
+            kind: 1,
+            flags: 0,
+            attr: 1 | 0x2_0000 | (2 << 23) | (2 << 27),
+            format: 0,
+            attr2: 0,
+            compression: 0,
+            zcull: 0,
+            range_lo: 0,
+            range_hi: 0,
+            size: 0x1_0000,
+            alignment: 0,
+            offset: 0,
+            limit: 0,
+            address: 0,
+            space: 0,
+            internal: 0,
+        };
+        assert_eq!(
+            resources_for_arch(&mut s8_gm107, Space::Framebuffer, PteArch::PreGm200, false),
+            Err(status::INVALID_ARGUMENT)
+        );
+        let mut z24s8_gm107 = Params {
+            attr: 4 | 0x2_0000 | (2 << 23) | (2 << 27),
+            ..s8_gm107
+        };
+        assert!(resources_for_arch(
+            &mut z24s8_gm107,
+            Space::Framebuffer,
+            PteArch::PreGm200,
+            false
+        )
+        .is_ok());
+        assert_eq!(z24s8_gm107.format, 0x46);
     }
 
     #[test]
@@ -6164,7 +6334,8 @@ mod tests {
         let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
         let mut virt_params = Params::read(&virt_req);
         virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
-        let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
+        let _ = resources_for_arch(&mut virt_params, Space::Virtual, PteArch::TuringPlus, false)
+            .unwrap();
         assert_eq!((virt_params.attr >> 12) & 3, 2);
         assert_eq!(virt_params.format, 0x08);
         virt_params.write(&mut virt_req);

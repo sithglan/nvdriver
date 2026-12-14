@@ -6708,7 +6708,12 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 #define KMS_SEMSURF_STRIDE            32ULL
 #define KMS_SEMSURF_MAX_SUBMITTED_OFF 0x18ULL
 
-static u64 kms_semsurf_read_slot_locked(struct nv_rs_kms_semsurf *ss, u64 index)
+/* Serializes shared RM semaphore-surface backing I/O (read-check-write and 32-bit
+ * maxSubmitted+sem32 updates) across independent KMS imports of the same REF_MEMORY
+ * backing. Always acquired inside ss->lock. */
+static DEFINE_SPINLOCK(nv_rs_kms_semsurf_io_lock);
+
+static u64 kms_semsurf_read_slot_io(struct nv_rs_kms_semsurf *ss, u64 index)
 {
 	u64 off = index * KMS_SEMSURF_STRIDE;
 
@@ -6733,8 +6738,18 @@ static u64 kms_semsurf_read_slot_locked(struct nv_rs_kms_semsurf *ss, u64 index)
 	return ss->values[index];
 }
 
-static void kms_semsurf_write_slot_locked(struct nv_rs_kms_semsurf *ss,
-					  u64 index, u64 value)
+static u64 kms_semsurf_read_slot_locked(struct nv_rs_kms_semsurf *ss, u64 index)
+{
+	u64 val;
+
+	spin_lock(&nv_rs_kms_semsurf_io_lock);
+	val = kms_semsurf_read_slot_io(ss, index);
+	spin_unlock(&nv_rs_kms_semsurf_io_lock);
+	return val;
+}
+
+static void kms_semsurf_write_slot_io(struct nv_rs_kms_semsurf *ss,
+				      u64 index, u64 value)
 {
 	u64 off = index * KMS_SEMSURF_STRIDE;
 
@@ -6757,6 +6772,36 @@ static void kms_semsurf_write_slot_locked(struct nv_rs_kms_semsurf *ss,
 	}
 }
 
+static void kms_semsurf_write_slot_locked(struct nv_rs_kms_semsurf *ss,
+					  u64 index, u64 value)
+{
+	spin_lock(&nv_rs_kms_semsurf_io_lock);
+	kms_semsurf_write_slot_io(ss, index, value);
+	spin_unlock(&nv_rs_kms_semsurf_io_lock);
+}
+
+static bool kms_semsurf_advance_slot_locked(struct nv_rs_kms_semsurf *ss,
+					    u64 index, u64 wait_value,
+					    bool has_new_value, u64 new_value,
+					    bool *out_advanced)
+{
+	u64 cur;
+	bool ready;
+	bool advanced = false;
+
+	spin_lock(&nv_rs_kms_semsurf_io_lock);
+	cur = kms_semsurf_read_slot_io(ss, index);
+	ready = (cur >= wait_value);
+	if (ready && has_new_value && new_value > cur) {
+		kms_semsurf_write_slot_io(ss, index, new_value);
+		advanced = true;
+	}
+	spin_unlock(&nv_rs_kms_semsurf_io_lock);
+	if (out_advanced)
+		*out_advanced = advanced;
+	return ready;
+}
+
 static void kms_semsurf_fire_ready_locked(struct nv_rs_kms_semsurf *ss,
 					  struct list_head *ready)
 {
@@ -6766,16 +6811,15 @@ static void kms_semsurf_fire_ready_locked(struct nv_rs_kms_semsurf *ss,
 	do {
 		progressed = false;
 		list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-			u64 cur;
+			bool advanced = false;
 
 			if (w->index >= ss->count)
 				continue;
-			cur = kms_semsurf_read_slot_locked(ss, w->index);
-			if (cur >= w->wait_value) {
-				if (w->has_new_value && w->new_value > cur) {
-					kms_semsurf_write_slot_locked(ss, w->index, w->new_value);
+			if (kms_semsurf_advance_slot_locked(ss, w->index, w->wait_value,
+							    w->has_new_value, w->new_value,
+							    &advanced)) {
+				if (advanced)
 					progressed = true;
-				}
 				w->armed = false;
 				list_move_tail(&w->link, ready);
 			}
@@ -7037,7 +7081,6 @@ static int kms_semsurf_auto_update(struct nv_rs_kms_semsurf *ss,
 	struct nv_rs_kms_semsurf_waiter *w;
 	LIST_HEAD(ready);
 	unsigned long flags;
-	u64 cur;
 
 	if (!ss || index >= ss->count || new_value <= wait_value)
 		return -EINVAL;
@@ -7052,10 +7095,7 @@ static int kms_semsurf_auto_update(struct nv_rs_kms_semsurf *ss,
 		kfree(w);
 		return -ENODEV;
 	}
-	cur = kms_semsurf_read_slot_locked(ss, index);
-	if (cur >= wait_value) {
-		if (new_value > cur)
-			kms_semsurf_write_slot_locked(ss, index, new_value);
+	if (kms_semsurf_advance_slot_locked(ss, index, wait_value, true, new_value, NULL)) {
 		kms_semsurf_fire_ready_locked(ss, &ready);
 		spin_unlock_irqrestore(&ss->lock, flags);
 		kfree(w);
@@ -11644,6 +11684,48 @@ static void __exit nv_rs_modeset_exit(void)
 			if (s->win_pb[i].os_handle)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
+		}
+		if (!list_empty(&s->pending_mem_list)) {
+			struct nv_rs_kms_mem_entry *entry, *tmp;
+
+			pr_warn("nvidia_rs_modeset: parking retained framebuffer backing for client 0x%x in nvidia_rs\n",
+				s->h_client);
+			list_for_each_entry_safe(entry, tmp, &s->pending_mem_list, link) {
+				u32 p;
+
+				list_del_init(&entry->link);
+				if (entry->mem.is_vidmem) {
+					if (entry->mem.bar1_cookie)
+						kms_zap_mem_bar1_revokers(&entry->mem);
+					if (entry->mem.kmap_addr) {
+						iounmap((void __iomem __force *)entry->mem.kmap_addr);
+						entry->mem.kmap_addr = NULL;
+					}
+					if (entry->mem.bar1_cookie) {
+						nv_rs_modeset_bar1_unmap(s->gpu_id,
+									 entry->mem.bar1_cookie);
+						entry->mem.bar1_cookie = 0;
+						entry->mem.bar1_phys = 0;
+					}
+					/* Keep vram_token allocated in nvidia_rs until teardown. */
+				} else {
+					if (entry->mem.kmap_addr) {
+						vunmap(entry->mem.kmap_addr);
+						entry->mem.kmap_addr = NULL;
+					}
+					if (entry->mem.pages) {
+						for (p = 0; p < entry->mem.page_count; p++) {
+							if (entry->mem.pages[p])
+								put_page(entry->mem.pages[p]);
+						}
+						kvfree(entry->mem.pages);
+						entry->mem.pages = NULL;
+					}
+					/* Keep sysmem_pin_token pinned in nvidia_rs until teardown. */
+				}
+				kms_destroy_mem_entry_sync(entry);
+				kfree(entry);
+			}
 		}
 		kfree(s);
 	}

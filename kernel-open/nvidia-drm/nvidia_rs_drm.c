@@ -3742,7 +3742,6 @@ static void nv_rs_drm_release(struct drm_device *dev)
 
 	if (!nv_dev)
 		return;
-	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
 		u32 i;
 
@@ -3752,6 +3751,7 @@ static void nv_rs_drm_release(struct drm_device *dev)
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
 	}
+	dev->dev_private = NULL;
 	if (nv_dev->plat_dev)
 		platform_device_unregister(nv_dev->plat_dev);
 	if (nv_dev->pdev)

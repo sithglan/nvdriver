@@ -1965,28 +1965,37 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback_va_table(self);
             return status::INVALID_ARGUMENT;
         };
-        if map_len_aligned != 0
-            && self
-                .gpus
-                .facts_mut(gpu)
-                .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm())
-        {
-            let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
-            if virt_range.is_none() && va_aligned <= 0x1_1fff_ffff && va_end_incl >= 0x1_0000_0000 {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            }
-            let externally_owned = va_space_handle != 0
-                && self
-                    .classes
-                    .space(client, va_space_handle)
-                    .is_some_and(|s| s.externally_owned);
-            if !externally_owned
-                && va_aligned <= 0x0000_00ff_ffff_ffff
-                && va_end_incl >= 0x0000_00f0_0000_0000
-            {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
+        if map_len_aligned != 0 {
+            let (is_gsp_rm, is_maxwell) = self.gpus.facts_mut(gpu).map_or((false, false), |f| {
+                (
+                    f.is_gsp_rm() || f.uses_gsp_rm(),
+                    matches!(f.arch()[0], 0x110 | 0x120),
+                )
+            });
+            let reserve_kernel_ctx_va = is_gsp_rm || (is_maxwell && engine.present(gpu));
+            if is_gsp_rm || reserve_kernel_ctx_va {
+                let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
+                if is_gsp_rm
+                    && virt_range.is_none()
+                    && va_aligned <= 0x1_1fff_ffff
+                    && va_end_incl >= 0x1_0000_0000
+                {
+                    rollback_va_table(self);
+                    return status::INVALID_ARGUMENT;
+                }
+                let externally_owned = va_space_handle != 0
+                    && self
+                        .classes
+                        .space(client, va_space_handle)
+                        .is_some_and(|s| s.externally_owned);
+                if reserve_kernel_ctx_va
+                    && !externally_owned
+                    && va_aligned <= 0x0000_00ff_ffff_ffff
+                    && va_end_incl >= 0x0000_00f0_0000_0000
+                {
+                    rollback_va_table(self);
+                    return status::INVALID_ARGUMENT;
+                }
             }
         }
         let turing_plus = self

@@ -8458,11 +8458,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let (region, turing_plus) = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.boot0 != 0 => {
-                (facts.video, !facts.is_gv100() && facts.arch()[0] >= 0x160)
-            }
-            _ => (None, false),
+        let (region, pte_arch) = match self.gpus.facts_mut(device.gpu_id) {
+            Some(facts) if facts.boot0 != 0 => (
+                facts.video,
+                memory::PteArch::from_arch(facts.arch()[0], facts.is_gv100()),
+            ),
+            _ => (None, memory::PteArch::PreGm200),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -8474,12 +8475,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let compr_req = (get(params, 24) >> 12) & 3;
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let granted = match self.classes.memory.video_alloc_for_arch_with_engine(
+        let granted = match self.classes.memory.video_alloc_for_pte_arch_with_engine(
             self.engine,
             device.gpu_id,
             &mut reply,
             &region,
-            turing_plus,
+            pte_arch,
         ) {
             Ok(granted) => granted,
             Err(status) => return status,
@@ -8600,13 +8601,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let turing_plus = self
+        let pte_arch = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or(memory::PteArch::PreGm200, |f| {
+                memory::PteArch::from_arch(f.arch()[0], f.is_gv100())
+            });
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let request = match memory::system_for_arch(&mut reply, turing_plus) {
+        let request = match memory::system_for_pte_arch(&mut reply, pte_arch) {
             Ok(request) => request,
             Err(status) => return status,
         };
@@ -8814,10 +8817,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let turing_plus = self
+        let pte_arch = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or(memory::PteArch::PreGm200, |f| {
+                memory::PteArch::from_arch(f.arch()[0], f.is_gv100())
+            });
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
@@ -8865,12 +8870,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             Some((device.gpu_id, target_space_pdb, target_space_id))
         };
-        let range = match memory.virtual_alloc_reserved_matching_with_pending(
+        let range = match memory.virtual_alloc_reserved_matching_for_pte_arch_with_pending(
             &mut reply,
             &heap,
             gsp_reserved,
             kernel_ctx_reserved,
-            turing_plus,
+            pte_arch,
             target_hw_space,
             |obj_client, obj_handle, obj_gpu, owner| {
                 if obj_client == 0 || (obj_gpu != 0 && obj_gpu != device.gpu_id) {
