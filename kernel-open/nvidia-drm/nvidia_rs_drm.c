@@ -484,6 +484,7 @@ struct nv_rs_semsurf_wait_cb {
 	struct nv_rs_kms_semsurf *semsurf;
 	struct nv_rs_gem_object *ctx_gem;
 	u64 index;
+	u64 pre_wait_value;
 	u64 post_wait_value;
 };
 
@@ -1308,15 +1309,28 @@ static void nv_rs_semsurf_put_wcb(struct nv_rs_semsurf_wait_cb *wcb)
 	}
 }
 
-static int nv_rs_semsurf_signal_retry(struct nv_rs_kms_semsurf *semsurf,
-				      u64 index, u64 value)
+static int nv_rs_semsurf_auto_update_retry(struct nv_rs_kms_semsurf *semsurf,
+					   u64 index, u64 pre_wait_value,
+					   u64 post_wait_value)
 {
 	int attempt, rc = -EINVAL;
 
-	if (!semsurf || !nv_kms.semsurf_signal)
+	if (!semsurf)
 		return -EINVAL;
+	if (!nv_kms.semsurf_auto_update) {
+		if (!nv_kms.semsurf_signal)
+			return -EINVAL;
+		for (attempt = 0; attempt < 20; attempt++) {
+			rc = nv_kms.semsurf_signal(semsurf, index, post_wait_value);
+			if (rc != -EAGAIN)
+				return rc;
+			usleep_range(100, 300);
+		}
+		return rc;
+	}
 	for (attempt = 0; attempt < 20; attempt++) {
-		rc = nv_kms.semsurf_signal(semsurf, index, value);
+		rc = nv_kms.semsurf_auto_update(semsurf, index, pre_wait_value,
+						post_wait_value);
 		if (rc != -EAGAIN)
 			return rc;
 		usleep_range(100, 300);
@@ -1341,11 +1355,13 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 		spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
 		if (!wcb)
 			break;
-		rc = nv_rs_semsurf_signal_retry(wcb->semsurf, wcb->index,
-						wcb->post_wait_value);
+		rc = nv_rs_semsurf_auto_update_retry(wcb->semsurf, wcb->index,
+						     wcb->pre_wait_value,
+						     wcb->post_wait_value);
 		if (rc < 0) {
-			pr_err_ratelimited("nvidia_rs_drm: deferred semsurf_signal failed (rc=%d, index=%llu, val=%llu)\n",
-					   rc, wcb->index, wcb->post_wait_value);
+			pr_err_ratelimited("nvidia_rs_drm: deferred semsurf_auto_update failed (rc=%d, index=%llu, pre=%llu, post=%llu)\n",
+					   rc, wcb->index, wcb->pre_wait_value,
+					   wcb->post_wait_value);
 			atomic_cmpxchg(&ctx_gem->fence_signal_err, 0, rc);
 		}
 		nv_rs_semsurf_put_wcb(wcb);
@@ -2231,6 +2247,10 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
+	if (p->pre_wait_value >= p->post_wait_value) {
+		drm_dev_exit(idx);
+		return -EINVAL;
+	}
 	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
 	if (!ctx_obj) {
 		drm_dev_exit(idx);
@@ -2273,6 +2293,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	wcb->semsurf = ctx_gem->semsurf;
 	wcb->ctx_gem = ctx_gem;
 	wcb->index = ctx_gem->fence_sem_index;
+	wcb->pre_wait_value = p->pre_wait_value;
 	wcb->post_wait_value = p->post_wait_value;
 
 	drm_gem_object_get(ctx_obj);
@@ -2281,12 +2302,15 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		int sig_err;
 
 		/* Input fence is already signaled; flush any older queued
-		 * signals for this context first so inline completion stays ordered. */
+		 * auto-updates for this context first, then arm the pre->post
+		 * transition (writes immediately if GPU already reached pre_wait_value,
+		 * or waits for GPU pre-wait release without overwriting backwards). */
 		mutex_lock(&ctx_gem->fence_signal_mutex);
 		nv_rs_semsurf_drain_pending(ctx_gem);
-		ret = nv_rs_semsurf_signal_retry(ctx_gem->semsurf,
-						 ctx_gem->fence_sem_index,
-						 p->post_wait_value);
+		ret = nv_rs_semsurf_auto_update_retry(ctx_gem->semsurf,
+						      ctx_gem->fence_sem_index,
+						      p->pre_wait_value,
+						      p->post_wait_value);
 		sig_err = atomic_xchg(&ctx_gem->fence_signal_err, 0);
 		if (ret == 0 && sig_err < 0)
 			ret = sig_err;

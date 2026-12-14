@@ -2349,7 +2349,7 @@ fn gm200_pmu_dmem_rpc(
         ptr_le[3],
     ];
     let mut head = guard.read(CMDQ0_HEAD)?;
-    if head < cmdq_off || head >= cmdq_end {
+    if head < cmdq_off || head >= cmdq_end || (head & 3) != 0 {
         return Err(-5);
     }
     if head + 12 + 4 > cmdq_end {
@@ -2669,11 +2669,14 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     let pool_off = u32::from(u16::from_le_bytes([hdr[0x20], hdr[0x21]]));
     let pool_bytes = u32::from(u16::from_le_bytes([hdr[0x22], hdr[0x23]]));
     let dmem_limit = dmem_bytes.min(0x1_0000);
-    if q0_size == 0
-        || msgq_size == 0
+    if q0_size < 32
+        || msgq_size < 32
+        || (q_base & 3) != 0
         || (q0_size & 3) != 0
         || (q1_size & 3) != 0
         || (msgq_size & 3) != 0
+        || pool_bytes < 24
+        || (pool_off & 3) != 0
     {
         return Err(-5);
     }
@@ -2685,7 +2688,7 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
         return Err(-5);
     }
     let pool_end = pool_off.checked_add(pool_bytes).ok_or(-5)?;
-    if pool_end > dmem_bytes || (pool_bytes != 0 && pool_off < msgq_end && pool_end > cmdq_off) {
+    if pool_end > dmem_limit || (pool_off < msgq_end && pool_end > cmdq_off) {
         return Err(-5);
     }
     let adv = (init_len + 3) & !3;
@@ -2779,22 +2782,28 @@ fn gm200_unpack_tagged(
     Ok(decoded.bytes())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcrUnloadOutcome {
+    Unlocked,
+    RemainsLockedDesktop,
+}
+
 /// Runs GM200 ACR HS unload on PMU (`0x10a000`), verifying mailbox status and WPR1 unlock.
 /// On desktop GM200 silicon (`BAR0[0x12e0]` bit 1 == 0), `0x1140bb8` halts cleanly with
-/// `mb0 == 0x1f` (precondition refused) without unlocking WPR1; subsequent HS Level-3
-/// `ACR_LOAD` (`0x11432b8`) re-authenticates WPR1 cleanly with `mb0 == 0`.
+/// `mb0 == 0x1f` (precondition refused) without unlocking WPR1 (`RemainsLockedDesktop`);
+/// subsequent HS Level-3 `ACR_LOAD` (`0x11432b8`) re-authenticates WPR1 cleanly with `mb0 == 0`.
 #[inline(never)]
 fn gm200_acr_unload_verified(
     pci: *mut core::ffi::c_void,
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
-) -> Result<(), i32> {
+) -> Result<AcrUnloadOutcome, i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     let (u_bundle, u_sig) = ChipId::Gm200.acr_unload_bundles().ok_or(-22)?;
     let mb0 = run_legacy_acr_hs_falcon(guard, pack, u_bundle, u_sig, 0x10_a000, None)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_00a2, mb0) };
     if mb0 == 0x1f {
-        return Ok(());
+        return Ok(AcrUnloadOutcome::RemainsLockedDesktop);
     }
     if mb0 != 0 {
         return Err(-5);
@@ -2806,7 +2815,7 @@ fn gm200_acr_unload_verified(
     if wpr_lo <= wpr_hi && wpr_lo != 0 {
         return Err(-5);
     }
-    Ok(())
+    Ok(AcrUnloadOutcome::Unlocked)
 }
 
 /// Top-of-VRAM bytes reserved for GM200 EVO instmem + WPR1 + WPR1 shadow + PMU LS surfaces
@@ -3038,7 +3047,7 @@ fn gm200_boot_acr_and_fecs(
     guard.write(0x10_0cd4, 3)?;
     let wpr_hi = guard.read(0x10_0cd4)? >> 4;
     if wpr_lo <= wpr_hi && wpr_lo != 0 {
-        gm200_acr_unload_verified(pci, guard, pack)?;
+        let _ = gm200_acr_unload_verified(pci, guard, pack)?;
     }
 
     // Pulse PFIFO + PGRAPH + CE0..2 reset (`NV_PMC_ENABLE` bits 6, 7, 8, 12, 21 — leaving
@@ -3070,9 +3079,15 @@ fn gm200_boot_acr_and_fecs(
     let wpr_shadow = wpr_start.saturating_sub(0x10_0000);
     gm200_pramin_write_bytes(guard, wpr_shadow, &scratch.wpr_blob[..total_blob])?;
 
-    // 4. Sync GPC MMU (`0x418880`) & FB/LTC config with HUB MMU (`0x100c80`), replay
-    //    `sw_nonctx` (netlist region 6), enable GRFIFO (`0x400500 = 0x10001`), and release
-    //    FECS/GPCCS ctxsw reset (`0x409614`).
+    // 4. Release FECS/GPCCS ctxsw reset (`0x409614`) BEFORE replaying `sw_nonctx` and syncing
+    //    GPC MMU / FB / LTC config so PRI writes into SYS/GPC/BE units are not dropped while
+    //    `SYS/GPC/BE_CONTEXT_RESET` is still asserted after `NV_PMC_ENABLE` reset.
+    guard.write(0x40_9614, 0x70)?;
+    let _ = guard.read(0x40_9614)?;
+    unsafe { nv_rs_os_busy_us(10) };
+    guard.write(0x40_9614, 0x770)?;
+    let _ = guard.read(0x40_9614)?;
+    unsafe { nv_rs_os_busy_us(10) };
     let mmu_now = guard.read(0x10_0c80).unwrap_or(0);
     let _ = guard.write(0x41_8880, 0xf300_187f & mmu_now);
     let _ = guard.write(0x41_8890, 0);
@@ -3098,6 +3113,10 @@ fn gm200_boot_acr_and_fecs(
     }
     let fb_cfg0 = guard.read(0x10_0800).unwrap_or(0);
     let _ = guard.write(0x41_88ac, fb_cfg0);
+    // `_nv033559rm` (`OBJGR+0xe88` in `grStateLoad`): program 64 KiB big-page size (`bits 18:17 = 1`)
+    // in `NV_PGRAPH_PRI_GPCS_MMU_CTRL` (`0x4188b0`) to match Maxwell v1 PDB `BIG_PAGE_SIZE_64KB`.
+    let gpc_mmu_bs = guard.read(0x41_88b0).unwrap_or(0);
+    let _ = guard.write(0x41_88b0, (gpc_mmu_bs & 0xfff9_ffff) | 0x0002_0000);
     let fb_cfg1 = guard.read(0x10_0804).unwrap_or(0);
     let _ = guard.write(0x41_833c, fb_cfg1);
     let ltc_cnt = guard.read(0x12_006c).unwrap_or(0) & 0xf;
@@ -3109,13 +3128,7 @@ fn gm200_boot_acr_and_fecs(
     }
     let _ = guard.write(0x40_0500, 0x0001_0001);
     let _ = guard.write(0x40_0100, 0xffff_ffff);
-    let _ = guard.write(0x40_013c, 0xffff_ffff);
-    guard.write(0x40_9614, 0x70)?;
-    let _ = guard.read(0x40_9614)?;
-    unsafe { nv_rs_os_busy_us(10) };
-    guard.write(0x40_9614, 0x770)?;
-    let _ = guard.read(0x40_9614)?;
-    unsafe { nv_rs_os_busy_us(10) };
+    let _ = guard.write(0x40_013c, 0x0039_01f3);
 
     // 5. Run GM200 ACR HS on PMU (`0x10a000`): authenticates WPR1, locks WPR1, bootstraps PMU LS.
     let (acr_bundle, sig_bundle) = ChipId::Gm200.acr_firmware_bundles().ok_or(-22)?;
@@ -3179,9 +3192,9 @@ fn gm200_boot_acr_and_fecs(
         let _ = guard.write(0x40_4600, 0xc000_0000);
         let _ = guard.write(0x40_4490, 0xc000_0000);
         let _ = guard.write(0x40_7020, 0x4000_0000);
-        let _ = guard.write(0x40_8030, 0x4000_0000);
-        let _ = guard.write(0x40_6018, 0x4000_0000);
-        let _ = guard.write(0x40_5840, 0x4000_0000);
+        let _ = guard.write(0x40_8030, 0xc000_0000);
+        let _ = guard.write(0x40_6018, 0xc000_0000);
+        let _ = guard.write(0x40_5840, 0xc000_0000);
         let _ = guard.write(0x40_5844, 0x00ff_ffff);
         // `_nv032233rm` (+0xf58), `_nv032236rm` (+0xf60), `_nv032215rm` (+0xf50),
         // and `_nv033426rm` (+0x10b0, GM200-only `0x400054 = 0x2c350f63`).
@@ -3197,6 +3210,10 @@ fn gm200_boot_acr_and_fecs(
         ] {
             let _ = guard.write(reg, 0xffff_ffff);
         }
+        if let (Ok(bar1_lo), Ok(bar1_hi)) = (guard.read(0x8_8014), guard.read(0x8_8018)) {
+            let _ = guard.write(0x12d0, (bar1_lo >> 26) | ((bar1_hi & 0xff) << 6));
+        }
+        let _ = guard.write(0x2a0c, 0x803f_ffff);
         if let Ok(w) = guard.read(0x2a04) {
             let _ = guard.write(0x2a04, w | 0x3fff_ffff);
         }
@@ -3252,6 +3269,10 @@ fn gm200_boot_acr_and_fecs(
             let _ = guard.write(base - 0xd4, 0x4000_0000);
             let _ = guard.write(base + 0xc0, 0xffff_ffff);
             let _ = guard.write(base + 0xc4, 0xffff_ffff);
+        }
+        // `_nv033717rm`: GM200 GPC MMU bit 25:24 enable.
+        if let Ok(v) = guard.read(0x41_88a4) {
+            let _ = guard.write(0x41_88a4, v | 0x0300_0000);
         }
     }
 
@@ -3906,7 +3927,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 Err(err) => {
                                     unsafe { nv_rs_bringup_note(pci, 0x4c47_00a1, err as u32) };
                                     if gm200_wpr1_locked {
-                                        if gm200_acr_unload_verified(pci, &mut guard, &pack).is_ok() {
+                                        if matches!(
+                                            gm200_acr_unload_verified(pci, &mut guard, &pack),
+                                            Ok(AcrUnloadOutcome::Unlocked)
+                                        ) {
                                             gm200_wpr1_locked = false;
                                         }
                                         return Err(err);
@@ -4139,8 +4163,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     },
                     Err(_) => Err(-2),
                 };
-                if let Err(e) = res {
-                    unload_err = Some(e);
+                match res {
+                    Ok(AcrUnloadOutcome::Unlocked) => {}
+                    Ok(AcrUnloadOutcome::RemainsLockedDesktop) => {
+                        // Desktop GM200 (`BAR0[0x12e0]` bit 1 == 0): `0x1140bb8` halts with
+                        // `mb0 == 0x1f` without unlocking WPR1; subsequent HS Level-3 `ACR_LOAD`
+                        // re-authenticates WPR1 cleanly.
+                    }
+                    Err(e) => {
+                        unload_err = Some(e);
+                    }
                 }
             }
             return restore_err.or(park_err).or(unload_err).map_or(retired, Err);

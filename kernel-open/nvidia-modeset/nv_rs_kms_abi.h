@@ -284,6 +284,8 @@ struct nv_rs_kms_ops {
 				struct nv_rs_kms_semsurf *ss);
 	u64 (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index);
 	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
+	int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *ss,
+				   u64 index, u64 wait_value, u64 new_value);
 	int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *ss,
 				       u64 index, u64 wait_value,
 				       nv_rs_kms_semsurf_cb_t cb, void *ctx,

@@ -587,6 +587,12 @@ unsafe fn quiesce_channel(
             }
             return false;
         }
+        let Ok(cur) = rd32_checked(pci, chnctl_reg) else {
+            return false;
+        };
+        if cur != u32::MAX && (cur & 0x001f_0003) == 0 {
+            return true;
+        }
         // Clear any stuck exception or halted supervisor first so hardware can advance into shutdown.
         clear_channel_exception(pci, chn_num);
         resume_supervisor(pci);
@@ -594,7 +600,7 @@ unsafe fn quiesce_channel(
         // Base/Overlay uses 0x4f00. Apply TRASH_AND_ABORT first while keeping ALLOC/CONNECT so an active
         // or halted channel drains to IDLE/EMPTY, then clear ALLOC/CONNECT to reach DEALLOC (0).
         let trash = if is_core { 0x0000_4b00 } else { 0x0000_4f00 };
-        if rd32_checked(pci, chnctl_reg).is_ok_and(|v| ((v >> 16) & 0x1f) != 0) {
+        if ((cur >> 16) & 0x1f) != 0 {
             wr32(pci, chnctl_reg, trash | 0x3);
             let mut drain = 0u32;
             while drain < 400 {
@@ -961,7 +967,7 @@ pub(crate) unsafe fn retry_retained_pci_lease(gpu_id: u32) -> bool {
         let Some(slot) = slot_for_gpu_mut(gpu_id) else {
             return true;
         };
-        if slot.rt.active || slot.pci.is_null() {
+        if slot.pci.is_null() || (slot.rt.active && !nv_rs_pci_is_removed(slot.pci)) {
             return true;
         }
         unregister_slot(slot, gpu_id);

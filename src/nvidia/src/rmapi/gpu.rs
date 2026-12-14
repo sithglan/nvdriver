@@ -4008,11 +4008,6 @@ fn fb_info_index_val(
 ) -> Result<u32, NvStatus> {
     let val = match idx {
         0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-        // `NV2080_CTRL_FB_INFO_INDEX_PSEUDO_CHANNEL_MODE` (0 = disabled on Maxwell GDDR5).
-        0x24 => match topology {
-            Some(t) if t.ram_type == 0x08 => 0,
-            _ => return Err(status::INVALID_ARGUMENT),
-        },
         0x4 | 0x19 => match topology {
             Some(t) => t.fbp_count,
             None => return Err(status::NOT_SUPPORTED),
@@ -4742,6 +4737,21 @@ const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
     })
 }
 
+/// GR info entries where GM200 differs from the GV100 values in `fill_gr_info`,
+/// matching 580.178.04 `_nv030620rm` (`.rodata+0x4c61c40`) and Maxwell SM 5.2 topology.
+const fn gm200_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
+    Some(match idx {
+        0x00 | 0x20 | 0x2c..=0x2e => 1,
+        0x14 | 0x15 | 0x1b => 6,
+        0x17 | 0x19 => 4,
+        0x1c | 0x1e | 0x1f => 2,
+        0x1d => sm_count * 128,
+        0x23 | 0x28 | 0x2b => 0,
+        0x25 => 12,
+        _ => return None,
+    })
+}
+
 fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -> NvStatus {
     // Both pointer-based controls copy their temporary list back only after every index succeeds.
     if entries.iter().any(|entry| get(entry, 0) > 0x39) {
@@ -4782,8 +4792,9 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
             0x34 => 0xf,
             _ => 0,
         };
-        let val = match (arch, gm107_gr_info(idx, sm_count)) {
-            ([0x110, 7, _], Some(gm107)) => gm107,
+        let val = match arch {
+            [0x110, 7, _] => gm107_gr_info(idx, sm_count).unwrap_or(val),
+            [0x120, 0, _] => gm200_gr_info(idx, sm_count).unwrap_or(val),
             _ => val,
         };
         put(entry, 4, val);
@@ -7878,14 +7889,15 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
         if handle == 0 {
             // The default space of the device; a device in MULTIPLE_VASPACES mode has none.
             return match self.device {
-                Some(device) if device.va_mode != 2 && device.va_plain => Ok(SpaceInfo {
-                    handle: 0,
-                    // The channel classes read only the limit of this, for the instance
-                    // block; it stays the version 2 one until the instance block has a
-                    // version 1 form (see `Bound::default_space` for the client's view).
-                    space: VaSpace::DEVICE_DEFAULT,
-                    directory: None,
-                }),
+                Some(device)
+                    if device.va_mode != 2 && (device.va_plain || device.default_va_geometry) =>
+                {
+                    Ok(SpaceInfo {
+                        handle: 0,
+                        space: VaSpace::DEVICE_DEFAULT,
+                        directory: device.default_pdb,
+                    })
+                }
                 _ => Err(status::INVALID_STATE),
             };
         }
@@ -7925,7 +7937,11 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             space: match entry.space {
                 Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             },
-            directory: entry.directory,
+            directory: entry.directory.or_else(|| {
+                matches!(entry.space, Constructed::DeviceDefault(_))
+                    .then(|| self.device.and_then(|d| d.default_pdb))
+                    .flatten()
+            }),
         })
     }
     fn memory(&self, client: u32, handle: u32) -> Option<MemoryInfo> {
@@ -8020,30 +8036,58 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .facts(gpu_id)
             .is_some_and(|f| matches!(f.arch()[0], 0x110 | 0x120));
         let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
-        let maxwell_default_bounds =
-            is_maxwell && va_start == 0 && va_limit == 0 && (va_size == 0 || va_size == (1u64 << 40));
+        let maxwell_default_bounds = is_maxwell
+            && va_start == 0
+            && va_limit == 0
+            && (va_size == 0 || va_size == (1u64 << 40));
         let va_plain = flags == 0 && no_bounds;
         let default_geometry = (no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0)
             || (maxwell_default_bounds
-                && flags & !(DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS | DEVICE_FLAG_VASPACE_SIZE | 0x1000) == 0);
+                && flags
+                    & !(DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS | DEVICE_FLAG_VASPACE_SIZE | 0x1000)
+                    == 0);
+        let mut allocated_default_pdb: Option<u64> = None;
         let (default_space_id, default_pdb, default_va_geometry) =
             if share != 0 && share != object.client {
-                self.classes
-                    .shared_device_with_default_space(share, gpu_id)
-                    .map(|owner| {
-                        (
-                            owner.default_space_id,
-                            owner.default_pdb,
-                            default_geometry && owner.default_va_geometry,
-                        )
-                    })
-                    .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain))
+                if let Some(owner) = self.classes.shared_device_with_default_space(share, gpu_id) {
+                    (
+                        owner.default_space_id,
+                        owner.default_pdb,
+                        default_geometry && owner.default_va_geometry,
+                    )
+                } else {
+                    let pdb = if is_maxwell {
+                        self.engine.alloc_vaspace_page_dir(gpu_id).map(|address| {
+                            allocated_default_pdb = Some(address);
+                            PageDir {
+                                address,
+                                entries: 0,
+                                sysmem: false,
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    (self.classes.alloc_space_id(), pdb, va_plain)
+                }
             } else {
                 // hClientShare == 0 names the GPU's global space, not this device's own space.
                 let known_geometry = va_plain || (share == object.client && default_geometry);
-                (self.classes.alloc_space_id(), None, known_geometry)
+                let pdb = if is_maxwell {
+                    self.engine.alloc_vaspace_page_dir(gpu_id).map(|address| {
+                        allocated_default_pdb = Some(address);
+                        PageDir {
+                            address,
+                            entries: 0,
+                            sysmem: false,
+                        }
+                    })
+                } else {
+                    None
+                };
+                (self.classes.alloc_space_id(), pdb, known_geometry)
             };
-        self.classes.insert(Entry {
+        let st = self.classes.insert(Entry {
             client: object.client,
             handle: object.handle,
             parent: object.parent,
@@ -8064,7 +8108,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
-        })
+        });
+        if st != status::OK {
+            if let Some(addr) = allocated_default_pdb {
+                self.engine.free_vaspace_page_dir(gpu_id, addr);
+            }
+        }
+        st
     }
 
     /// Subdevice (`_nv057381rm`): an instance below 8 that the device does not have yet.
@@ -8158,7 +8208,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         };
         let Some(slot) = self.classes.spaces.ensure_slot() else {
             if let Some(dir) = directory {
-                self.engine.free_vaspace_page_dir(device.gpu_id, dir.address);
+                self.engine
+                    .free_vaspace_page_dir(device.gpu_id, dir.address);
             }
             return status::INSUFFICIENT_RESOURCES;
         };
@@ -8173,7 +8224,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if result != status::OK {
             self.classes.remove(object.client, object.handle);
             if let Some(dir) = directory {
-                self.engine.free_vaspace_page_dir(device.gpu_id, dir.address);
+                self.engine
+                    .free_vaspace_page_dir(device.gpu_id, dir.address);
             }
         }
         result
@@ -8745,7 +8797,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| matches!(f.arch()[0], 0x110 | 0x120));
-        let reserve_kernel_ctx_va = is_gsp_rm || is_maxwell;
+        let reserve_kernel_ctx_va = is_gsp_rm || (is_maxwell && self.engine.present(device.gpu_id));
         if reserve_kernel_ctx_va
             && !space.externally_owned
             && !is_guard_page_reservation
@@ -10972,45 +11024,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             );
         }
         if object.client == object.handle {
-            loop {
-                let mut found: Option<(u32, u64)> = None;
-                let mut idx = 0usize;
-                while idx < self.classes.spaces.len() {
-                    if let Some(sp) = self.classes.spaces[idx] {
-                        if sp.client == object.client {
-                            self.classes.spaces[idx] = None;
-                            found = match (sp.space, sp.directory) {
-                                (Constructed::New(va), Some(dir))
-                                    if !va.externally_owned && !dir.sysmem && dir.address != 0 =>
-                                {
-                                    let gpu_id = self
-                                        .classes
-                                        .find(sp.client, sp.handle)
-                                        .map_or(0, |e| e.gpu_id);
-                                    Some((gpu_id, dir.address))
-                                }
-                                _ => Some((0, 0)),
-                            };
-                            break;
-                        }
-                    }
-                    idx += 1;
-                }
-                let Some((gpu_id, addr)) = found else {
-                    break;
-                };
-                if gpu_id != 0 && addr != 0 {
-                    let still_referenced = self
-                        .classes
-                        .spaces
-                        .iter()
-                        .flatten()
-                        .any(|sp| sp.directory.is_some_and(|d| d.address == addr));
-                    if !still_referenced {
-                        self.engine.free_vaspace_page_dir(gpu_id, addr);
-                    }
-                }
-            }
+            self.free_client_vaspace_and_device_pdbs(object.client);
             self.classes.remove_client(self.os, object.client);
             return;
         }
@@ -11033,14 +11047,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         };
         if entry.kind == Kind::VaSpace {
             if let Some(addr) = freed_space_dir {
-                let still_referenced = self
-                    .classes
-                    .spaces
-                    .iter()
-                    .flatten()
-                    .any(|sp| sp.directory.is_some_and(|d| d.address == addr));
-                if !still_referenced {
+                if !self.pdb_still_referenced(entry.gpu_id, addr, None) {
                     self.engine.free_vaspace_page_dir(entry.gpu_id, addr);
+                }
+            }
+        }
+        if entry.kind == Kind::Device {
+            if let Some(dir) = entry.default_pdb {
+                if !dir.sysmem
+                    && dir.address != 0
+                    && entry.gpu_id != 0
+                    && !self.pdb_still_referenced(entry.gpu_id, dir.address, None)
+                {
+                    self.engine.free_vaspace_page_dir(entry.gpu_id, dir.address);
                 }
             }
         }
@@ -12498,7 +12517,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     size: zero,
                     alignment: zero,
                 }; channel::CONTEXT_BUFFERS];
-                let count = match self.engine.gr_context_buffers(entry.gpu_id, 0, &mut buffers) {
+                let count = match self
+                    .engine
+                    .gr_context_buffers(entry.gpu_id, 0, &mut buffers)
+                {
                     Ok(c) => c.min(channel::CONTEXT_BUFFERS),
                     Err(st) => return st,
                 };
@@ -12535,7 +12557,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 let h_client = {
                     let c = get(params, 0);
-                    if c == 0 { object.client } else { c }
+                    if c == 0 {
+                        object.client
+                    } else {
+                        c
+                    }
                 };
                 if h_client != object.client {
                     return status::INSUFFICIENT_PERMISSIONS;
@@ -13062,6 +13088,79 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     #[inline(never)]
+    fn pdb_still_referenced(&self, gpu_id: u32, addr: u64, ignore_client: Option<u32>) -> bool {
+        self.classes
+            .spaces
+            .iter()
+            .flatten()
+            .any(|sp| sp.directory.is_some_and(|d| d.address == addr))
+            || self.classes.entries.iter().flatten().any(|e| {
+                ignore_client.is_none_or(|c| e.client != c)
+                    && e.kind == Kind::Device
+                    && e.default_pdb.is_some_and(|d| d.address == addr)
+            })
+            || self.classes.channels.has_page_dir(gpu_id, addr)
+    }
+
+    #[inline(never)]
+    fn free_client_vaspace_and_device_pdbs(&mut self, client: u32) {
+        loop {
+            let mut found: Option<(u32, u64)> = None;
+            let mut idx = 0usize;
+            while idx < self.classes.spaces.len() {
+                if let Some(sp) = self.classes.spaces[idx] {
+                    if sp.client == client {
+                        self.classes.spaces[idx] = None;
+                        found = match (sp.space, sp.directory) {
+                            (Constructed::New(va), Some(dir))
+                                if !va.externally_owned && !dir.sysmem && dir.address != 0 =>
+                            {
+                                let gpu_id = self
+                                    .classes
+                                    .find(sp.client, sp.handle)
+                                    .map_or(0, |e| e.gpu_id);
+                                Some((gpu_id, dir.address))
+                            }
+                            _ => Some((0, 0)),
+                        };
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+            let Some((gpu_id, addr)) = found else {
+                break;
+            };
+            if gpu_id != 0 && addr != 0 && !self.pdb_still_referenced(gpu_id, addr, Some(client)) {
+                self.engine.free_vaspace_page_dir(gpu_id, addr);
+            }
+        }
+        loop {
+            let mut found: Option<(u32, u64)> = None;
+            let mut idx = 0usize;
+            while idx < self.classes.entries.len() {
+                if let Some(entry) = self.classes.entries[idx].as_mut() {
+                    if entry.client == client && entry.kind == Kind::Device {
+                        if let Some(dir) = entry.default_pdb.take() {
+                            if !dir.sysmem && dir.address != 0 && entry.gpu_id != 0 {
+                                found = Some((entry.gpu_id, dir.address));
+                                break;
+                            }
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            let Some((gpu_id, addr)) = found else {
+                break;
+            };
+            if !self.pdb_still_referenced(gpu_id, addr, Some(client)) {
+                self.engine.free_vaspace_page_dir(gpu_id, addr);
+            }
+        }
+    }
+
+    #[inline(never)]
     fn subdevice_control_tail(
         &mut self,
         object: &ObjectRef,
@@ -13527,5 +13626,20 @@ mod lowest_indexed_slot_tests {
             lowest_indexed_slot(&entries, &index, first.client, 0x1002),
             None
         );
+    }
+
+    #[test]
+    fn gm200_gr_info_matches_maxwell2_architecture_constants() {
+        // 22-SM GTX 980 Ti (GM200-310) values verified against 580.178.04 `_nv030620rm`.
+        assert_eq!(gm200_gr_info(0x00, 22), Some(1));
+        assert_eq!(gm200_gr_info(0x14, 22), Some(6)); // max GPCs
+        assert_eq!(gm200_gr_info(0x17, 22), Some(4)); // max TPCs per GPC
+        assert_eq!(gm200_gr_info(0x1c, 22), Some(2)); // max PPCs per GPC
+        assert_eq!(gm200_gr_info(0x1d, 22), Some(22 * 128)); // CUDA cores (128/SM)
+        assert_eq!(gm200_gr_info(0x20, 22), Some(1));
+        assert_eq!(gm200_gr_info(0x23, 22), Some(0)); // no GV100 tensor cores
+        assert_eq!(gm200_gr_info(0x25, 22), Some(12)); // total PPCs
+        assert_eq!(gm200_gr_info(0x2c, 22), Some(1));
+        assert_eq!(gm200_gr_info(0x99, 22), None);
     }
 }

@@ -1989,7 +1989,7 @@ pub(crate) unsafe fn lookup_channel(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
-        let (ctx_vram, ctx_size) = if info.runlist == 0 {
+        let (ctx_vram, ctx_size) = if info.needs_gr_ctx {
             match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 Some(eng) => {
                     eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
@@ -3131,6 +3131,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            crate::evo_display::unregister_pre_gsp_display(gpu_id);
             if !retired {
                 return Err(-5);
             }

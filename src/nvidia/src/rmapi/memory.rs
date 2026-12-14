@@ -4739,8 +4739,6 @@ pub fn resolve_mapping_pte_kind(
             0xca => 0x0f,
             k => k,
         }
-    } else if is_sysmem {
-        0x00
     } else {
         backing_kind
     };
@@ -4907,12 +4905,34 @@ mod tests {
                 internal: 0,
             };
             let res = resources_for_arch(&mut p, Space::Framebuffer, false, false);
-            assert!(res.is_ok(), "depth={depth} zf={zformat} zs={zspacking}: {res:?}");
+            assert!(
+                res.is_ok(),
+                "depth={depth} zf={zformat} zs={zspacking}: {res:?}"
+            );
             assert_eq!(
                 p.format, expected,
                 "depth={depth} zf={zformat} zs={zspacking}"
             );
         }
+    }
+
+    #[test]
+    fn pre_turing_sysmem_preserves_backing_pte_kind() {
+        // Pre-Turing (Maxwell/Pascal/Volta) sysmem mappings must preserve non-zero backing kinds
+        // (e.g. 0xfe GENERIC_16BX2 for block-linear sysmem surfaces) rather than forcing pitch 0.
+        assert_eq!(
+            resolve_mapping_pte_kind(false, 0, 0, true, 0xfe, 0),
+            Ok(0xfe)
+        );
+        assert_eq!(
+            resolve_mapping_pte_kind(false, 0, 0, true, 0x00, 0),
+            Ok(0x00)
+        );
+        // Virtual kind override (`PAGE_KIND_VIRTUAL = 0x08`) also passes through on pre-Turing.
+        assert_eq!(
+            resolve_mapping_pte_kind(false, 0x08, 0, true, 0x00, 0xfe),
+            Ok(0xfe)
+        );
     }
 
     fn none(_: usize) -> Option<Extent> {

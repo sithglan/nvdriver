@@ -744,8 +744,10 @@ struct nv_rs_kms_semsurf_waiter {
 	unsigned long id;
 	u64 index;
 	u64 wait_value;
+	u64 new_value;
 	nv_rs_kms_semsurf_cb_t cb;
 	void *ctx;
+	bool has_new_value;
 	bool armed;
 };
 
@@ -6713,12 +6715,16 @@ static u64 kms_semsurf_read_slot_locked(struct nv_rs_kms_semsurf *ss, u64 index)
 	if (ss->sem_va && off + KMS_SEMSURF_STRIDE <= ss->sem_size) {
 		rmb();
 		if (!ss->is_64bit && ss->max_va && off + KMS_SEMSURF_STRIDE <= ss->max_size) {
-			/* Exact 580.178.04 _semsurfGetValue 32-bit + maxSubmitted algorithm. */
-			u64 sem32 = (u64)READ_ONCE(*(const u32 *)(ss->sem_va + off));
+			/* Exact 580.178.04 _semsurfGetValue 32-bit + maxSubmitted algorithm:
+			 * read maxSubmitted BEFORE sem32 with an rmb() between them. */
 			u64 max_sub = READ_ONCE(*(const u64 *)(ss->max_va + off +
 							       KMS_SEMSURF_MAX_SUBMITTED_OFF));
+			u64 sem32;
 
-			if ((max_sub & 0xffffffffULL) < sem32)
+			rmb();
+			sem32 = (u64)READ_ONCE(*(const u32 *)(ss->sem_va + off));
+
+			if ((max_sub & 0xffffffffULL) < sem32 && max_sub >= 0x100000000ULL)
 				max_sub -= 0x100000000ULL;
 			return (max_sub & 0xffffffff00000000ULL) | sem32;
 		}
@@ -6751,31 +6757,37 @@ static void kms_semsurf_write_slot_locked(struct nv_rs_kms_semsurf *ss,
 	}
 }
 
-static void kms_semsurf_poll_work(struct work_struct *work)
+static void kms_semsurf_fire_ready_locked(struct nv_rs_kms_semsurf *ss,
+					  struct list_head *ready)
 {
-	struct nv_rs_kms_semsurf *ss =
-		container_of(work, struct nv_rs_kms_semsurf, poll_work.work);
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
-	LIST_HEAD(ready);
-	unsigned long flags;
+	bool progressed;
 
-	spin_lock_irqsave(&ss->lock, flags);
-	if (ss->destroying) {
-		spin_unlock_irqrestore(&ss->lock, flags);
-		return;
-	}
-	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		if (w->index < ss->count &&
-		    kms_semsurf_read_slot_locked(ss, w->index) >= w->wait_value) {
-			w->armed = false;
-			list_move_tail(&w->link, &ready);
+	do {
+		progressed = false;
+		list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
+			u64 cur;
+
+			if (w->index >= ss->count)
+				continue;
+			cur = kms_semsurf_read_slot_locked(ss, w->index);
+			if (cur >= w->wait_value) {
+				if (w->has_new_value && w->new_value > cur) {
+					kms_semsurf_write_slot_locked(ss, w->index, w->new_value);
+					progressed = true;
+				}
+				w->armed = false;
+				list_move_tail(&w->link, ready);
+			}
 		}
-	}
-	if (!list_empty(&ss->waiters) && !ss->destroying && ss->sem_va)
-		schedule_delayed_work(&ss->poll_work, msecs_to_jiffies(1));
-	spin_unlock_irqrestore(&ss->lock, flags);
+	} while (progressed);
+}
 
-	list_for_each_entry_safe(w, tmp, &ready, link) {
+static void kms_semsurf_dispatch_ready(struct list_head *ready)
+{
+	struct nv_rs_kms_semsurf_waiter *w, *tmp;
+
+	list_for_each_entry_safe(w, tmp, ready, link) {
 		nv_rs_kms_semsurf_cb_t cb = w->cb;
 		void *ctx = w->ctx;
 
@@ -6784,6 +6796,26 @@ static void kms_semsurf_poll_work(struct work_struct *work)
 		if (cb)
 			cb(ctx);
 	}
+}
+
+static void kms_semsurf_poll_work(struct work_struct *work)
+{
+	struct nv_rs_kms_semsurf *ss =
+		container_of(work, struct nv_rs_kms_semsurf, poll_work.work);
+	LIST_HEAD(ready);
+	unsigned long flags;
+
+	spin_lock_irqsave(&ss->lock, flags);
+	if (ss->destroying) {
+		spin_unlock_irqrestore(&ss->lock, flags);
+		return;
+	}
+	kms_semsurf_fire_ready_locked(ss, &ready);
+	if (!list_empty(&ss->waiters) && !ss->destroying && ss->sem_va)
+		schedule_delayed_work(&ss->poll_work, msecs_to_jiffies(1));
+	spin_unlock_irqrestore(&ss->lock, flags);
+
+	kms_semsurf_dispatch_ready(&ready);
 }
 
 static void kms_semsurf_release_pages(struct page **pages, u32 page_count,
@@ -6978,7 +7010,6 @@ static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
 
 static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
 {
-	struct nv_rs_kms_semsurf_waiter *w, *tmp;
 	LIST_HEAD(ready);
 	unsigned long flags;
 
@@ -6987,23 +7018,62 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 
 	spin_lock_irqsave(&ss->lock, flags);
 	kms_semsurf_write_slot_locked(ss, index, value);
-	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		if (w->index == index && value >= w->wait_value) {
-			w->armed = false;
-			list_move_tail(&w->link, &ready);
-		}
-	}
+	kms_semsurf_fire_ready_locked(ss, &ready);
 	spin_unlock_irqrestore(&ss->lock, flags);
 
-	list_for_each_entry_safe(w, tmp, &ready, link) {
-		nv_rs_kms_semsurf_cb_t cb = w->cb;
-		void *ctx = w->ctx;
+	kms_semsurf_dispatch_ready(&ready);
+	return 0;
+}
 
-		list_del(&w->link);
+/*
+ * Exact 580.178.04 `registerSemaphoreSurfaceCallback(..., cb=NULL, waitValue, newValue)`:
+ * wait until slot `index` reaches `wait_value` (GPU pre-wait release) before advancing it
+ * to `new_value` (post-wait acquire release). Never overwrites backwards before the GPU
+ * reaches `wait_value`, which would deadlock the GPU's subsequent semaphore acquire.
+ */
+static int kms_semsurf_auto_update(struct nv_rs_kms_semsurf *ss,
+				   u64 index, u64 wait_value, u64 new_value)
+{
+	struct nv_rs_kms_semsurf_waiter *w;
+	LIST_HEAD(ready);
+	unsigned long flags;
+	u64 cur;
+
+	if (!ss || index >= ss->count || new_value <= wait_value)
+		return -EINVAL;
+
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+
+	spin_lock_irqsave(&ss->lock, flags);
+	if (ss->destroying) {
+		spin_unlock_irqrestore(&ss->lock, flags);
 		kfree(w);
-		if (cb)
-			cb(ctx);
+		return -ENODEV;
 	}
+	cur = kms_semsurf_read_slot_locked(ss, index);
+	if (cur >= wait_value) {
+		if (new_value > cur)
+			kms_semsurf_write_slot_locked(ss, index, new_value);
+		kms_semsurf_fire_ready_locked(ss, &ready);
+		spin_unlock_irqrestore(&ss->lock, flags);
+		kfree(w);
+		kms_semsurf_dispatch_ready(&ready);
+		return 0;
+	}
+	w->id = 0;
+	w->index = index;
+	w->wait_value = wait_value;
+	w->new_value = new_value;
+	w->has_new_value = true;
+	w->cb = NULL;
+	w->ctx = NULL;
+	w->armed = true;
+	list_add_tail(&w->link, &ss->waiters);
+	if (ss->sem_va && !ss->destroying)
+		schedule_delayed_work(&ss->poll_work, msecs_to_jiffies(1));
+	spin_unlock_irqrestore(&ss->lock, flags);
 	return 0;
 }
 
@@ -7179,6 +7249,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->semsurf_destroy         = kms_semsurf_destroy;
 	out_ops->semsurf_read            = kms_semsurf_read;
 	out_ops->semsurf_signal          = kms_semsurf_signal;
+	out_ops->semsurf_auto_update     = kms_semsurf_auto_update;
 	out_ops->semsurf_register_waiter = kms_semsurf_register_waiter;
 	out_ops->semsurf_cancel_waiter   = kms_semsurf_cancel_waiter;
 	out_ops->grant_permissions       = kms_grant_permissions;

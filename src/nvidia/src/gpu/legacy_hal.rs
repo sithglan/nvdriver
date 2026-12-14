@@ -1757,7 +1757,7 @@ pub mod fifo {
     pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
         matches!(
             chip,
-            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+            ChipId::Gm107 | ChipId::Gm200 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
         )
     }
 
@@ -2065,6 +2065,7 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(malformed_mask, 0);
         assert!(fifo::skips_tsg_preempt(true, true, 4, malformed_mask));
+        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm200));
         assert!(!fifo::copy_runlists_from_ptop(chip::ChipId::Gm204));
         assert!(!fifo::skips_tsg_preempt(true, true, 0, 0));
         assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));

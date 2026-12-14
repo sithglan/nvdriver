@@ -224,6 +224,33 @@ pub fn ramfc_words(
     ]))
 }
 
+/// The RAMFC slot sequence of `_nv028300rm` on Maxwell (`GM10x`/`GM20x`, `_nv005971rm`):
+/// writes `0x9c = 0x100` (`_nv028000rm`) and `0xfc = runqueue & 1` (`_nv028016rm`), while
+/// leaving GV100-only words `0xac` (`_nv028292rm`), `0xf4` (`_nv028023rm`/`_nv027989rm`),
+/// `0x218` (`_nv028014rm`), and `0x220/0x224` (`_nv027999rm`) untouched.
+pub fn ramfc_words_maxwell(
+    memory: &[u8; RAMFC_IMAGE_BYTES],
+    runqueue: u8,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    let word = |offset: u32| (offset, get(memory, offset));
+    sink(Op::Write(&[
+        word(0x48),
+        word(0x4c),
+        word(0x00),
+        word(0x14),
+        word(0x10),
+        (0x9c, 0x100),
+        word(0x84),
+        word(0x94),
+        word(0x30),
+        word(0xf8),
+        word(0xe8),
+        word(0xe4),
+        (0xfc, u32::from(runqueue & 1)),
+    ]))
+}
+
 /// TSG header of a runlist: type, timeslice, number of channel entries, group id.
 pub fn runlist_header(timeout: u8, scale: u8, length: u32, group: u32) -> [u32; 4] {
     [

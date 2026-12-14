@@ -556,14 +556,14 @@ pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
     }
     let mut row_offset = 1u32;
     for p in [3u32, 5, 7, 11, 13] {
-        if n % p != 0 {
+        if !n.is_multiple_of(p) {
             row_offset = p;
             break;
         }
     }
     // `_nv033637rm`: pack 6 x 5-bit (3-bit GPC ID) entries per register across 6 registers.
     let mut packed = [0u32; 6];
-    for word in 0..6usize {
+    for (word, slot) in packed.iter_mut().enumerate() {
         let base = word * 6;
         let mut val = 0u32;
         for lane in 0..6usize {
@@ -572,7 +572,7 @@ pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
                 val |= u32::from(tiles[ti] & 0x7) << (lane * 5);
             }
         }
-        packed[word] = val;
+        *slot = val;
     }
     let cfg = (n << 8) | (row_offset & 0xff);
     // GPCS_CRSTR (`0x41_8b00`).
@@ -1034,17 +1034,21 @@ fn replay_init_lists_impl<I: Io>(
         return (st, 43);
     }
 
-    // Slot +0x1248(0) (_nv033490rm): clear bits 18:17 of 0x400088.
-    let clk = io.read32(GR_CLK_GATE_CTRL);
-    io.write32(GR_CLK_GATE_CTRL, clk & 0xfff9_ffff);
+    // Slot +0x1248(0) (_nv033490rm): GV100-only; stub on GM200.
+    if !is_gm200 {
+        let clk = io.read32(GR_CLK_GATE_CTRL);
+        io.write32(GR_CLK_GATE_CTRL, clk & 0xfff9_ffff);
+    }
 
     // Enable bundle broadcast and replay sw_bundle_init (+ sw_veid_bundle_init on GV100).
     io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
     let st = replay_bundle_list_for(io, regions.sw_bundle_init, is_gm200);
     if st != NvStatus::OK {
         io.write32(FE_BUNDLE_CONFIG, 0);
-        let clk = io.read32(GR_CLK_GATE_CTRL);
-        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        if !is_gm200 {
+            let clk = io.read32(GR_CLK_GATE_CTRL);
+            io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        }
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return (st, 44);
     }
@@ -1055,23 +1059,29 @@ fn replay_init_lists_impl<I: Io>(
     };
     io.write32(FE_BUNDLE_CONFIG, 0);
     if st != NvStatus::OK {
-        let clk = io.read32(GR_CLK_GATE_CTRL);
-        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        if !is_gm200 {
+            let clk = io.read32(GR_CLK_GATE_CTRL);
+            io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        }
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return (st, 45);
     }
 
     let st = wait_gr_idle_for(io, is_gm200);
     if st != NvStatus::OK {
-        let clk = io.read32(GR_CLK_GATE_CTRL);
-        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        if !is_gm200 {
+            let clk = io.read32(GR_CLK_GATE_CTRL);
+            io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        }
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return (st, 46);
     }
 
     // Slot +0x1248(1) (_nv033490rm) & restore 0x404154.
-    let clk = io.read32(GR_CLK_GATE_CTRL);
-    io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+    if !is_gm200 {
+        let clk = io.read32(GR_CLK_GATE_CTRL);
+        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+    }
     io.write32(FE_CTXSW_HALT_REG, saved_404154);
 
     // sw_method_init (netlist region 7): 8-byte (addr, data) pairs.
@@ -1112,6 +1122,13 @@ fn replay_init_lists_impl<I: Io>(
         io.write32(0x41_be10, r | 0x80_0000);
         let r = io.read32(0x40_8804);
         io.write32(0x40_8804, r | 0x0400_0000);
+        // `_nv031582rm` (`OBJGR+0x1018`) and `_nv031579rm` (`OBJGR+0x1028`) inside `_nv031591rm`.
+        let r = io.read32(0x41_8e94);
+        io.write32(0x41_8e94, (r & 0xffff) | 0xc423_0000);
+        let r = io.read32(0x41_8e4c);
+        io.write32(0x41_8e4c, r | 0x7000_0000);
+        let r = io.read32(0x40_8840);
+        io.write32(0x40_8840, r & !3);
     } else {
         // Slot +0x1008 (_nv031591rm) post-init enables observed in GV100 transcript.
         let r = io.read32(0x41_8800);

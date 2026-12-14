@@ -1369,6 +1369,8 @@ pub struct Channel {
     /// Hardware TSG id of the owning group, preserved across `retire_pending` so
     /// method buffers stay mapped until deferred channel retirement completes.
     pub group_id: u32,
+    /// VRAM page-directory address bound into this channel's instance block (`0` for sysmem/none).
+    pub page_dir_address: u64,
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
@@ -1400,6 +1402,10 @@ pub struct ChannelInfo {
     pub space: u32,
     pub instance: Instance,
     pub context_bound: bool,
+    /// True when this channel requires a GR context buffer on `UVM_REGISTER_CHANNEL`:
+    /// it is on runlist 0 AND either its group owns a GR object or has no engine objects
+    /// yet with a default/GR0 group `engineType` (never for pure CE/GRCE channels).
+    pub needs_gr_ctx: bool,
 }
 
 /// Interleave mode actually submitted for a runlist build.
@@ -2122,8 +2128,7 @@ impl<A: RmAlloc> Table<A> {
         let members = self.member_count(request.client, group_handle);
         // Maxwell & Pascal's six-bit TSG length is checked before allocating a CHID
         // or modifying any channel/runlist state.
-        let max_members = if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL)
-        {
+        let max_members = if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
             63
         } else {
             MAX_GROUP_CHANNELS
@@ -2164,6 +2169,11 @@ impl<A: RmAlloc> Table<A> {
                 share_handle,
             )
         } else {
+            let thread = usize::from(flags >> CHANNEL_FLAG_THREAD_SHIFT & 3 != SHARE_SYNC);
+            if engine.uses_mmu_v1(request.gpu) && thread != 0 {
+                cleanup_rm_group(self, engine);
+                return status::NOT_SUPPORTED;
+            }
             let space = group
                 .space
                 .and_then(|handle| resolver.space(request.client, handle).ok());
@@ -2223,7 +2233,6 @@ impl<A: RmAlloc> Table<A> {
                 group.legacy_shares = [sync, asynchronous];
                 [sync, asynchronous]
             };
-            let thread = usize::from(flags >> CHANNEL_FLAG_THREAD_SHIFT & 3 != SHARE_SYNC);
             (thread as u32, space, legacy_shares[thread])
         };
         let legacy = self
@@ -2484,6 +2493,11 @@ impl<A: RmAlloc> Table<A> {
             flag_3b0,
             rm_group,
             group_id: group.id,
+            page_dir_address: if directory.sysmem {
+                0
+            } else {
+                directory.address
+            },
             retire_pending: false,
         });
         if group.in_use && !flag_3b0 {
@@ -2560,7 +2574,10 @@ impl<A: RmAlloc> Table<A> {
         let group = physical.group;
         let mmu_v1 = engine.uses_mmu_v1(gpu);
         let base = if mmu_v1 {
-            PdbWords::new_v1(&physical.directory, engine.uses_mmu_v1_per_vas_big_page(gpu))
+            PdbWords::new_v1(
+                &physical.directory,
+                engine.uses_mmu_v1_per_vas_big_page(gpu),
+            )
         } else {
             PdbWords::new(&physical.directory, physical.space.space.fault_capable)
         };
@@ -2647,7 +2664,10 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            let maxwell_runqueue = mmu_v1.then_some(physical.runqueue);
+            result = ramfc(&parameters, maxwell_runqueue, &mut |op| {
+                apply(engine, gpu, instance, op)
+            });
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -5105,6 +5125,15 @@ impl<A: RmAlloc> Table<A> {
                 channel.userd_aperture == Aperture::SystemCoherent && channel.userd_pages == pages
             })
     }
+    /// Whether any live or `retire_pending` channel on `gpu` still references VRAM page directory `addr`.
+    pub fn has_page_dir(&self, gpu: u32, addr: u64) -> bool {
+        addr != 0
+            && self
+                .channels
+                .iter()
+                .flatten()
+                .any(|channel| channel.gpu == gpu && channel.page_dir_address == addr)
+    }
 
     /// `bIsContextBound`: `nvGpuOpsBindChannelResources` sets it, `nvGpuOpsStopChannel`
     /// clears it. Returns false when the client has no such channel.
@@ -5139,6 +5168,24 @@ impl<A: RmAlloc> Table<A> {
     pub fn channel_info(&self, client: u32, channel: u32) -> Option<ChannelInfo> {
         let channel = self.channel(client, channel)?;
         let group = self.group(client, channel.group)?;
+        let mut has_gr_obj = false;
+        let mut has_any_obj = false;
+        for obj in self.objects.iter().flatten() {
+            if obj.client == client
+                && self
+                    .channel(client, obj.channel)
+                    .is_some_and(|other| other.group == channel.group)
+            {
+                has_any_obj = true;
+                if is_gr_class(obj.class) {
+                    has_gr_obj = true;
+                    break;
+                }
+            }
+        }
+        let needs_gr_ctx = channel.runlist == 0
+            && (has_gr_obj
+                || (!has_any_obj && (group.engine_param == 0 || group.engine_param == ENGINE_GR0)));
         Some(ChannelInfo {
             gpu: channel.gpu,
             id: channel.id,
@@ -5151,6 +5198,7 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
+            needs_gr_ctx,
         })
     }
 }
@@ -5204,12 +5252,19 @@ struct Physical<'a> {
 /// The RAMFC of a new channel as the write sequence of `_nv028300rm`; the values are
 /// those of `fifo::initialize_ramfc`.
 #[inline(never)]
-fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
+fn ramfc(
+    parameters: &RamfcParameters,
+    maxwell_runqueue: Option<u8>,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
     let mut memory = [0u8; image::RAMFC_IMAGE_BYTES];
     if fifo::initialize_ramfc(&mut memory, *parameters, &mut ImageOnly).is_err() {
         return status::INVALID_ARGUMENT;
     }
-    image::ramfc_words(&memory, parameters, sink)
+    match maxwell_runqueue {
+        Some(rq) => image::ramfc_words_maxwell(&memory, rq, sink),
+        None => image::ramfc_words(&memory, parameters, sink),
+    }
 }
 
 impl<A: RmAlloc> RunlistOwner for Table<A> {
@@ -5472,6 +5527,7 @@ mod unit_tests {
                 enable_staged: false,
                 context_bound: false,
                 rm_group: 0,
+                page_dir_address: 0,
                 retire_pending: false,
             });
         }
@@ -5778,6 +5834,7 @@ mod unit_tests {
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
+            page_dir_address: 0,
             retire_pending: false,
         });
     }
@@ -5997,6 +6054,7 @@ mod unit_tests {
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
+            page_dir_address: 0,
             retire_pending: false,
         });
 
@@ -6228,6 +6286,7 @@ mod unit_tests {
                 enable_staged: true,
                 context_bound: false,
                 rm_group: 0,
+                page_dir_address: 0,
                 retire_pending: false,
             });
         }
@@ -6474,6 +6533,7 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
+            page_dir_address: 0,
             retire_pending: false,
         });
 
@@ -6553,6 +6613,7 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
+            page_dir_address: 0,
             retire_pending: false,
         });
         eng.pending_blocked = true;
@@ -6888,6 +6949,7 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
+            page_dir_address: 0,
             retire_pending: false,
         });
         let c2 = table.channels.alloc_slot().unwrap();
@@ -6932,6 +6994,7 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
+            page_dir_address: 0,
             retire_pending: false,
         });
 
@@ -7046,6 +7109,7 @@ mod unit_tests {
                     enable_staged: true,
                     context_bound: true,
                     rm_group: 0,
+                    page_dir_address: 0,
                     retire_pending: false,
                     system_roots: None,
                 });
@@ -7191,5 +7255,92 @@ mod unit_tests {
             table.channels.iter().flatten().any(|ch| ch.id == 6),
         ];
         assert_eq!(remaining, [true, false]);
+    }
+
+    #[test]
+    fn has_page_dir_tracks_live_and_retire_pending_channels_per_gpu() {
+        let (client, g0, c0) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, g0, c0);
+        let pdb = 0x1_7b74_0000u64;
+        {
+            let ch = table.channels.iter_mut().flatten().next().unwrap();
+            ch.gpu = 1;
+            ch.id = 2;
+            ch.runlist = 0;
+            ch.bound = true;
+            ch.page_dir_address = pdb;
+            ch.retire_pending = true;
+        }
+        assert!(table.has_page_dir(1, pdb));
+        assert!(!table.has_page_dir(2, pdb));
+        assert!(!table.has_page_dir(1, 0));
+
+        // While unbind fails, the retire_pending channel stays and keeps the PDB pinned.
+        let mut eng = ScheduleRetryEngine::new(None);
+        eng.fail_unbind_channel = Some(2);
+        table.recover_retired_channels(&mut eng, 1);
+        assert!(table.has_page_dir(1, pdb));
+
+        // Once unbind succeeds and retirement completes, the PDB reference drops.
+        eng.fail_unbind_channel = None;
+        table.recover_retired_channels(&mut eng, 1);
+        assert!(!table.has_page_dir(1, pdb));
+    }
+
+    #[test]
+    fn needs_gr_ctx_excludes_copy_engine_channels_on_runlist_zero() {
+        let (client, g0, c0) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xb06f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, g0, c0);
+
+        // Fresh runlist-0 channel with default/GR0 group engine_param needs GR context.
+        assert!(table.channel_info(client, c0).unwrap().needs_gr_ctx);
+
+        // A copy-engine group (`engine_param = ENGINE_COPY0`) with no objects yet does not.
+        table
+            .groups
+            .iter_mut()
+            .flatten()
+            .next()
+            .unwrap()
+            .engine_param = ENGINE_COPY0;
+        assert!(!table.channel_info(client, c0).unwrap().needs_gr_ctx);
+
+        // A runlist-0 GRCE channel owning only a copy object does not need a GR context even
+        // when the group was created with default `engine_param = 0`.
+        table
+            .groups
+            .iter_mut()
+            .flatten()
+            .next()
+            .unwrap()
+            .engine_param = 0;
+        let slot = table.objects.alloc_slot().unwrap();
+        table.objects[slot] = Some(Object {
+            client,
+            handle: 0xb0b5_0001,
+            channel: c0,
+            class: CLASS_COPY_MAXWELL,
+            engine_descriptor: ENGDESC_COPY | 2,
+            engine: ENGINE_COPY0 + 2,
+        });
+        assert!(!table.channel_info(client, c0).unwrap().needs_gr_ctx);
+
+        // Once a GR object is attached to the same group, `needs_gr_ctx` becomes true.
+        let gr_slot = table.objects.alloc_slot().unwrap();
+        table.objects[gr_slot] = Some(Object {
+            client,
+            handle: 0xb1c0_0001,
+            channel: c0,
+            class: CLASS_COMPUTE_MAXWELL_B,
+            engine_descriptor: ENGDESC_GR0,
+            engine: ENGINE_GR0,
+        });
+        assert!(table.channel_info(client, c0).unwrap().needs_gr_ctx);
+
+        // Any non-zero runlist (async CE / video) never needs a GR context.
+        table.channels.iter_mut().flatten().next().unwrap().runlist = 4;
+        assert!(!table.channel_info(client, c0).unwrap().needs_gr_ctx);
     }
 }
