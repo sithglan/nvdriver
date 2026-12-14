@@ -79,7 +79,11 @@ pub struct Rom<'a> {
 impl<'a> Rom<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         let (image0, uefi) = super::vbios_devinit::expansion_rom_map(bytes);
-        Self { bytes, image0, uefi }
+        Self {
+            bytes,
+            image0,
+            uefi,
+        }
     }
 
     fn physical(&self, logical: usize) -> Option<usize> {
@@ -105,7 +109,12 @@ impl<'a> Rom<'a> {
     }
 
     fn readable(&self, logical: usize, bytes: usize) -> bool {
-        (0..bytes).all(|offset| logical.checked_add(offset).and_then(|at| self.byte(at)).is_some())
+        (0..bytes).all(|offset| {
+            logical
+                .checked_add(offset)
+                .and_then(|at| self.byte(at))
+                .is_some()
+        })
     }
 }
 
@@ -113,7 +122,9 @@ impl<'a> Rom<'a> {
 /// (`struct bit_entry`).
 fn bit_entry(rom: &Rom<'_>, tag: u8) -> Option<(u8, u16, usize)> {
     let bytes = rom.bytes;
-    let position = bytes.windows(6).position(|window| window == b"\xff\xb8BIT\x00")?;
+    let position = bytes
+        .windows(6)
+        .position(|window| window == b"\xff\xb8BIT\x00")?;
     let header = *bytes.get(position.checked_add(8)?)? as usize;
     let stride = *bytes.get(position.checked_add(9)?)? as usize;
     let count = *bytes.get(position.checked_add(10)?)? as usize;
@@ -246,8 +257,14 @@ pub fn init_images(rom: &Rom<'_>) -> Result<((usize, u32), (usize, u32)), Error>
             rom.byte(entry + offset + 1).ok_or(Error::Truncated)?,
         ]))
     };
-    let tables = (half(INIT_TABLES)? as usize, u32::from(half(INIT_TABLES + 2)?));
-    let scripts = (half(INIT_SCRIPTS)? as usize, u32::from(half(INIT_SCRIPTS + 2)?));
+    let tables = (
+        half(INIT_TABLES)? as usize,
+        u32::from(half(INIT_TABLES + 2)?),
+    );
+    let scripts = (
+        half(INIT_SCRIPTS)? as usize,
+        u32::from(half(INIT_SCRIPTS + 2)?),
+    );
     if tables.1 == 0 || scripts.1 == 0 {
         return Err(Error::NoInitData);
     }
@@ -344,7 +361,11 @@ fn imem<I: RegisterIo>(
     let mut offset = 0u32;
     while offset < bytes {
         if offset & 0xff == 0 {
-            write(io, PMU_BASE + IMEM_OFFSET, address.wrapping_add(offset) >> 8)?;
+            write(
+                io,
+                PMU_BASE + IMEM_OFFSET,
+                address.wrapping_add(offset) >> 8,
+            )?;
         }
         write(
             io,
@@ -403,8 +424,22 @@ pub fn load<I: RegisterIo>(io: &mut I, rom: &Rom<'_>) -> Result<Application, Err
     let app = application(rom, APP_DEVINIT)?;
     let (tables, scripts) = init_images(rom)?;
     reset(io)?;
-    imem(io, rom, app.boot_addr_pmu, app.boot_addr, app.boot_size, false)?;
-    imem(io, rom, app.code_addr_pmu, app.code_addr, app.code_size, SECURE_CODE)?;
+    imem(
+        io,
+        rom,
+        app.boot_addr_pmu,
+        app.boot_addr,
+        app.boot_size,
+        false,
+    )?;
+    imem(
+        io,
+        rom,
+        app.code_addr_pmu,
+        app.code_addr,
+        app.code_size,
+        SECURE_CODE,
+    )?;
     dmem(io, rom, app.data_addr_pmu, app.data_addr, app.data_size)?;
     let table_address = argument(io, app.args_addr.wrapping_add(8), 8)?;
     dmem(io, rom, table_address, tables.0, tables.1)?;

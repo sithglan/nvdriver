@@ -156,7 +156,7 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
     }
 }
 
-pub use super::bar0_poll::is_pri_fault_word as is_pri_error;
+pub(crate) use super::bar0_poll::is_pri_fault_word as is_pri_error;
 
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
@@ -314,11 +314,10 @@ pub fn fecs_bind_with_aperture<I: Io>(
             alt_first = false;
         }
         BIND_ALT_LAST.store(alt, Ordering::Relaxed);
-        if alt & 0x20 != 0 {
-            return GENERIC;
-        }
-        if alt & 0x10 != 0 {
-            return NvStatus::OK;
+        // `0x409040` is sampled for diagnostics only: on GM204 it stayed 0 for the whole window,
+        // so it must not decide the verdict (the status register is `0x409800`).
+        if mb0 == u32::MAX {
+            return TIMEOUT;
         }
         if is_pri_error(mb0) {
             return TIMEOUT;
@@ -356,6 +355,9 @@ pub fn fecs_save_with_aperture<I: Io>(
     io.write32(FECS_METHOD_PUSH, method);
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
+        if mb0 == u32::MAX {
+            return TIMEOUT;
+        }
         if is_pri_error(mb0) {
             return TIMEOUT;
         }
@@ -1350,13 +1352,15 @@ mod tests {
 
     #[test]
     fn fecs_bind_and_save_with_aperture_emit_target_bits() {
+        // `gf100_gr_fecs_bind_pointer`: status bits 4:5 of `0x409800` are cleared in place, so a
+        // stale `0x10` in the mailbox cannot be mistaken for a fresh acknowledgement.
         let mut gr = mailbox_gr(0x10);
         let st = fecs_bind_with_aperture(&mut gr, 0x8000_0000, Aperture::SystemNoncoherent);
         assert_eq!(st, NvStatus::OK);
         assert_eq!(
             gr.writes,
             [
-                (FECS_MAILBOX0_CLEAR, 0x30),
+                (FECS_MAILBOX0, 0u32),
                 (FECS_METHOD_DATA, 0xb008_0000),
                 (FECS_METHOD_PUSH, FECS_METHOD_BIND),
             ]
@@ -1372,7 +1376,7 @@ mod tests {
         assert_eq!(
             gr.writes,
             [
-                (FECS_MAILBOX0_CLEAR, 0x03),
+                (FECS_MAILBOX0, 0u32),
                 (FECS_METHOD_DATA, 0xa008_0000),
                 (FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE),
             ]
@@ -1469,8 +1473,13 @@ mod tests {
         assert!(gr.writes.contains(&(0x50_30c0, 0x2730)));
         assert!(gr.writes.contains(&(0x50_30f4, 0x1_e000)));
 
-        // Verify FECS bind uses 0x409840 = 0x30 and 0x807fdb90.
-        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x30)));
+        // Verify FECS bind clears status bits 4:5 of 0x409800 in place (`gf100_gr_fecs_bind_pointer`)
+        // rather than writing 0x30 to the clear register, and submits 0x807fdb90.
+        assert!(!gr.writes.iter().any(|&(a, _)| a == FECS_MAILBOX0_CLEAR));
+        assert!(gr
+            .writes
+            .iter()
+            .any(|&(a, v)| a == FECS_MAILBOX0 && v & 0x30 == 0));
         assert!(gr.writes.contains(&(FECS_METHOD_DATA, 0x807f_db90)));
         assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
         // Verify sw_ctx_load write.
@@ -1509,7 +1518,10 @@ mod tests {
         // Verify 0x404154 restored to 0x1800.
         assert!(gr.writes.contains(&(FE_CTXSW_HALT_REG, 0x1800)));
         // Verify FECS golden save (0x09) and unload (_nv033702rm: 0x01 + GR_CUR_CTX bit 31 cleared).
-        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x03)));
+        assert!(gr
+            .writes
+            .iter()
+            .any(|&(a, v)| a == FECS_MAILBOX0 && v & 0x03 == 0));
         assert!(gr
             .writes
             .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
