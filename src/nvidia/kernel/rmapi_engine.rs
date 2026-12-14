@@ -1095,6 +1095,10 @@ const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0100_0000;
 const MAXWELL_BUNDLE_CB_VA: u64 = 0x0000_00f0_0000_6000;
 const MAXWELL_PAGEPOOL_VA: u64 = 0x0000_00f0_0020_0000;
 const MAXWELL_GOLDEN_CTX_VA: u64 = 0x0000_00f0_0040_0000;
+/// `CB_RESERVED` from `gf100_grctx_generate`: the instance block's `0x210` pointer names the
+/// golden image at `ctx + CB_RESERVED`, while the context header (`0x1c = 1`, `0x20/0x28/0x2c = 0`)
+/// lives at `ctx + 0`.
+const MAXWELL_GOLDEN_IMAGE_OFFSET: u64 = 0x0000_0000_0008_0000;
 const MAXWELL_ATTRIB_CB_VA: u64 = 0x0000_00f0_0100_0000;
 const MAXWELL_TSG_CTX_VA_BASE: u64 = 0x0000_00f0_0400_0000;
 const MAXWELL_TSG_CTX_VA_STRIDE: u64 = 0x0040_0000;
@@ -1630,6 +1634,8 @@ pub struct LiveEngine {
     pub gr_ctx_count: usize,
     /// Backing VRAM physical address of the immutable FECS-saved golden GR context image.
     pub gr_ctx_vram: u64,
+    /// Page directory of the golden instance block, kept for the bind control probes.
+    pub golden_pdb: u64,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -1897,6 +1903,7 @@ impl LiveEngine {
             }; CONTEXT_BUFFERS],
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
+            golden_pdb: 0,
             tsg_gr_ctxs: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
@@ -4223,6 +4230,92 @@ impl LiveEngine {
         }
         old_ptes.clear_and_free();
         err_st
+    }
+
+    /// Maps `bytes` of VRAM at `va_base` into a Maxwell v1 page directory with **big pages**
+    /// (`big_page_shift` 16 = 64 KiB), filling both halves of each dual PDE. The ctxsw engine
+    /// selects the big half whenever the VASpace declares 64 KiB big pages (`_nv040836rm` bit
+    /// 11, `supports_per_vas_big_page` for GM200-class), and a walk that finds only the small
+    /// half has no valid entry. Big PTEs carry the same attributes as the small ones.
+    #[inline(never)]
+    fn map_v1_big_pages_in_pdb(
+        &mut self,
+        pdb: u64,
+        va_base: u64,
+        bytes: u64,
+        big_page_shift: u8,
+        phys_base: u64,
+    ) -> NvStatus {
+        if !self.active || self.pci.is_null() || pdb == 0 {
+            return status::INVALID_STATE;
+        }
+        if bytes == 0 {
+            return status::OK;
+        }
+        let page_size = 1u64 << big_page_shift;
+        if (va_base & (page_size - 1)) != 0 || (phys_base & (page_size - 1)) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let pages = bytes.div_ceil(page_size);
+        for p in 0..pages {
+            let va = va_base + p * page_size;
+            let Ok(walk) = mmu_v1::walk_va(va, big_page_shift) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+            let Ok(raw_pde) = self.uvm_read_pde_checked(pde_addr) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            let pt_big = if dec.aperture_big == mmu_v1::PdeAperture::VideoMemory
+                && dec.addr_big != 0
+            {
+                dec.addr_big
+            } else {
+                let Some(pt) = self.alloc_v1_128k() else {
+                    return status::NO_MEMORY;
+                };
+                if self.pramin_zero_checked(pt, 0x2_0000).is_err() {
+                    self.free_v1_128k_block(pt);
+                    return status::NO_MEMORY;
+                }
+                let mut next = dec;
+                next.aperture_big = mmu_v1::PdeAperture::VideoMemory;
+                next.size = mmu_v1::PdeSize::Full;
+                next.addr_big = pt;
+                next.vol_big = false;
+                if self
+                    .pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next))
+                    .is_err()
+                {
+                    return status::INVALID_ARGUMENT;
+                }
+                pt
+            };
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: false,
+                encrypted: false,
+                phys_addr: phys_base + p * page_size,
+                peer_id: 0,
+                volatile: false,
+                aperture: mmu_v1::PteAperture::VideoMemory,
+                lock: false,
+                kind: 0,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            });
+            let pte_addr = pt_big + u64::from(walk.big_pte_index) * 8;
+            if self.pramin_write64_checked(pte_addr, pte).is_err() {
+                return status::INVALID_ARGUMENT;
+            }
+        }
+        if let Err(st) = self.flush_bus_checked() {
+            return st;
+        }
+        self.flush_tlb_checked(pdb).err().unwrap_or(status::OK)
     }
 
     /// Clears (or restores Maxwell2 sparse PTE `VOL=1, VALID=0`) 4 KiB PTEs covering
@@ -6952,6 +7045,26 @@ impl LiveEngine {
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
+                        unsafe {
+                            nv_rs_bringup_note(
+                                pci,
+                                0x474f_0005,
+                                nv_rs_core::gpu::gr_golden::BIND_MB_FIRST
+                                    .load(core::sync::atomic::Ordering::Relaxed),
+                            );
+                            nv_rs_bringup_note(
+                                pci,
+                                0x474f_0006,
+                                nv_rs_core::gpu::gr_golden::BIND_MB_LAST
+                                    .load(core::sync::atomic::Ordering::Relaxed),
+                            );
+                            nv_rs_bringup_note(
+                                pci,
+                                0x474f_0007,
+                                nv_rs_core::gpu::gr_golden::BIND_POLLS
+                                    .load(core::sync::atomic::Ordering::Relaxed),
+                            );
+                        }
                     }
                     golden_ok = out.status == NvStatus::OK;
                 }
@@ -7025,21 +7138,89 @@ impl LiveEngine {
             }
         }
 
-        // Maxwell2 (`GM200`) instance block (`_nv040836rm`): bit 11 = 64 KiB big page, NO PDB_VER2.
-        let pdb_lo = ((pdb as u32) & !0xfff) | (1 << 11);
-        let pdb_hi = ((pdb >> 32) as u32) & 0xff;
-        self.pramin_write32(scratch_inst + 0x200, pdb_lo);
-        self.pramin_write32(scratch_inst + 0x204, pdb_hi);
-        self.pramin_write32(scratch_inst + 0x208, 0xffff_ffff);
-        self.pramin_write32(scratch_inst + 0x20c, 0x0000_00ff);
+        // The same window in the **big** half of the dual PDEs. GM204 declares 64 KiB big pages
+        // (`_nv040836rm` bit 11, `supports_per_vas_big_page`), so a ctxsw walk can select the big
+        // half; with only `aperture_small` populated that walk finds an invalid entry and the
+        // bind faults. Map the golden image window with 64 KiB big pages as well.
+        let image_va = MAXWELL_GOLDEN_CTX_VA + MAXWELL_GOLDEN_IMAGE_OFFSET;
+        let image_pa = ctx_vram + MAXWELL_GOLDEN_IMAGE_OFFSET;
+        let image_bytes = (ctx_size - MAXWELL_GOLDEN_IMAGE_OFFSET).div_ceil(0x1_0000) * 0x1_0000;
+        let big_status =
+            self.map_v1_big_pages_in_pdb(pdb, image_va, image_bytes, 16, image_pa);
+        unsafe { nv_rs_bringup_note(self.pci, 0x474f_0061, big_status.0) };
+        if big_status != status::OK {
+            return None;
+        }
 
-        let wfi_lo = ((MAXWELL_GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
-        let wfi_hi = ((MAXWELL_GOLDEN_CTX_VA >> 32) as u32) & 0xff;
+        // Maxwell2 (`GM200`) instance block (`_nv040836rm`): `gf100_vmm_join_` writes the v1
+        // page-directory address **unshifted and without a valid bit** (`nvkm_wo64(inst, 0x0200,
+        // pd->addr | aperture)`), and the VA limit at `0x0208` (`limit - 1`, high word `0x20c`).
+        // A `1 << 11` "valid" bit here shifts the PDB pointer 2 KiB into the directory, which the
+        // FECS rejects: `bind` faults with ISR `0x0001_0000` and error address `0x200`
+        // (`474f0054`), observed 2026-12-14.
+        // `gf100_chan_ramfc_write` + `nvkm_vmm_join_`: the instance block the FECS binds is a full
+        // FIFO channel block, not just a PDB/WFI pair - the ucode reads the RAMFC words while it
+        // validates the context, and faults (ISR `0x0001_0000`, error address `0x200`) when they
+        // are zero. Values are nouveau's GM204 words verbatim.
+        let userd = self.alloc_vram(0x1000, 0x1000)?;
+        self.pramin_zero(userd, 0x1000);
+        let userd_lo = userd as u32;
+        let userd_hi = ((userd >> 32) as u32) & 0xff;
+        let limit2 = 9u32; // ilog2(0x1000 / 8)
+        let ramfc: [(u64, u32); 15] = [
+            (0x08, userd_lo),
+            (0x0c, userd_hi),
+            (0x10, 0x0000_face),
+            (0x30, 0xffff_f902),
+            (0x48, 0),
+            (0x4c, limit2 << 16),
+            (0x54, 0x0000_0002),
+            (0x84, 0x2040_0000),
+            (0x94, 0x3000_0fff),
+            (0x9c, 0x0000_0100),
+            (0xa4, 0x1f1f_1f1f),
+            (0xa8, 0x1f1f_1f1f),
+            (0xac, 0x0000_001f),
+            (0xb8, 0xf800_0000),
+            (0xf8, 0x1000_3080),
+        ];
+        for (off, value) in ramfc {
+            self.pramin_write32(scratch_inst + off, value);
+        }
+        self.pramin_write32(scratch_inst + 0xfc, 0x1000_0010);
+
+        let pdb_lo = (pdb as u32) & !0xfff;
+        let pdb_hi = ((pdb >> 32) as u32) & 0xff;
+        // Exact `_nv040836rm` via the stock encoder: GM204 declares per-VASpace 64 KiB big pages,
+        // so bit 11 is set alongside `va_limit - 1` at `0x208`.
+        let pdb_words = mmu_v1::encode_inst_pdb(
+            ChipId::Gm204,
+            pdb,
+            mmu_v1::PdeAperture::VideoMemory,
+            false,
+            true,
+            0,
+            1u64 << 40,
+        );
+        self.pramin_write32(scratch_inst + 0x200, pdb_words.word_200);
+        self.pramin_write32(scratch_inst + 0x204, pdb_words.word_204);
+        self.pramin_write32(scratch_inst + 0x208, pdb_words.va_limit_208 as u32);
+        self.pramin_write32(
+            scratch_inst + 0x20c,
+            (pdb_words.va_limit_208 >> 32) as u32,
+        );
+
+        // `gf100_grctx_generate` names the golden image at `ctx->addr + CB_RESERVED`, not at
+        // the allocation base: the instance block's WFI pointer must land after the reserved
+        // context header region or the ctxsw engine walks an unmapped VA.
+        let image_va = MAXWELL_GOLDEN_CTX_VA + MAXWELL_GOLDEN_IMAGE_OFFSET;
+        let wfi_lo = ((image_va as u32) & !0xfff) | 0x4;
+        let wfi_hi = ((image_va >> 32) as u32) & 0xff;
         self.pramin_write32(scratch_inst + 0x210, wfi_lo);
         self.pramin_write32(scratch_inst + 0x214, wfi_hi);
-        self.pramin_write32(scratch_inst + 0xac, 0x1_0000);
         self.flush_bus();
         let _ = self.flush_tlb(pdb);
+        self.golden_pdb = pdb;
 
         Some(nv_rs_core::gpu::gr_golden::GlobalCtxBuffers {
             bundle_cb_va: MAXWELL_BUNDLE_CB_VA,
@@ -7050,9 +7231,46 @@ impl LiveEngine {
         })
     }
 
+    /// `gf100_gr_init_gpc_mmu` + `gm200_fb_init`: the GPC MMU names two 64 KiB INST-target buffers
+    /// in `0x4188b4`/`0x4188b8` and `0x100cc8`/`0x100ccc`, sized by `0x100cc4`. Allocating them in
+    /// the RM heap keeps them out of every later allocation; the top of VRAM cannot be used because
+    /// it does not decode through PRAMIN (`0xbad0ac24` at `phys_top - 0x20000`).
+    fn program_gpc_mmu_pages(&mut self) -> bool {
+        let Some(wr) = self.alloc_vram(0x1_0000, 0x1_0000) else {
+            return false;
+        };
+        let Some(rd) = self.alloc_vram(0x1_0000, 0x1_0000) else {
+            return false;
+        };
+        self.pramin_zero(wr, 0x1_0000);
+        self.pramin_zero(rd, 0x1_0000);
+        let mmu_ctrl = self.rd32(0x10_0c80);
+        self.wr32(0x41_8880, mmu_ctrl & 1);
+        self.wr32(0x41_88a4, 0x0300_0000);
+        self.wr32(0x41_8888, 0);
+        self.wr32(0x41_888c, 0);
+        self.wr32(0x41_8890, 0);
+        self.wr32(0x41_8894, 0);
+        self.wr32(0x41_88b4, (wr >> 8) as u32);
+        self.wr32(0x41_88b8, (rd >> 8) as u32);
+        self.wr32(0x10_0cc8, (wr >> 8) as u32);
+        self.wr32(0x10_0ccc, (rd >> 8) as u32);
+        let ctrl = self.rd32(0x10_0cc4);
+        // `min(size >> 16, 2) << 17` for two 64 KiB buffers.
+        self.wr32(0x10_0cc4, (ctrl & !0x0006_0000) | (1 << 17));
+        self.flush_bus();
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x474f_0039, (wr >> 12) as u32);
+            nv_rs_bringup_note(self.pci, 0x474f_003a, (rd >> 12) as u32);
+            nv_rs_bringup_note(self.pci, 0x474f_003b, self.rd32(0x41_88b4));
+            nv_rs_bringup_note(self.pci, 0x474f_003c, self.rd32(0x41_8880));
+            nv_rs_bringup_note(self.pci, 0x474f_003d, self.rd32(0x10_0cc4));
+        }
+        true
+    }
+
     /// Creates a real FECS golden GR context on Maxwell2 (`GM200`) using `golden` netlist
     /// regions and floorsweep geometry after ACR + FECS LS boot.
-    #[inline(never)]
     pub fn init_maxwell_golden_ctx(
         &mut self,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
@@ -7063,16 +7281,101 @@ impl LiveEngine {
         }
         let ctx_vram = self.gr_ctx_vram;
         let main_sz = self.gr_ctx_sizes[0].size;
-        self.pramin_zero(ctx_vram, main_sz);
-        self.pramin_write32(ctx_vram + 0x1c, 1);
+        // `gf100_grctx_generate` allocates `CB_RESERVED + gr->size` bytes and names the golden
+        // image at `ctx + CB_RESERVED` from the instance block. The image is copied back into
+        // `gr_ctx_vram` after the save so the launch path still reads it at offset 0.
+        let ctx_region_bytes = MAXWELL_GOLDEN_IMAGE_OFFSET + main_sz;
+        // 64 KiB aligned: the golden image inside the region is mapped with 64 KiB big pages, and
+        // both the VA and the physical address of every big page must be big-page aligned.
+        let Some(ctx_region) = self.alloc_vram(ctx_region_bytes, 0x1_0000) else {
+            return false;
+        };
+        self.pramin_zero(ctx_region, ctx_region_bytes);
+        self.pramin_write32(ctx_region + 0x1c, 1);
         let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) else {
             return false;
         };
         self.pramin_zero(scratch_inst, 0x1000);
-        let Some(global_cbs) = self.setup_golden_instance_block_v1(scratch_inst, ctx_vram, main_sz)
+        let Some(global_cbs) =
+            self.setup_golden_instance_block_v1(scratch_inst, ctx_region, ctx_region_bytes)
         else {
             return false;
         };
+        // Plan addendum discriminator: sample the ACR-loaded FECS identity/state and probe the
+        // reglist + ctxsw method mailboxes before the golden reset sequence touches the block.
+        // A non-zero ack proves the ACR image serves MMIO (world 2: reglist/PGRAPH state is
+        // missing, do not PIO-reload); all-zero acks mean the falcon is inert (world 1).
+        let probe = nv_rs_core::gpu::gr_golden::probe_fecs_state(self);
+        unsafe {
+            for (code, value) in [
+                (0x474f_0030, probe.cpuctl),
+                (0x474f_0031, probe.bootvec),
+                (0x474f_0032, probe.dmactl),
+                (0x474f_0033, probe.reglist_size),
+                (0x474f_0034, probe.bind_instance),
+                (0x474f_0035, probe.reglist_va),
+                (0x474f_0036, probe.ctxsw_stop),
+                (0x474f_0037, probe.ctxsw_start),
+                (0x474f_0038, probe.mailbox0),
+                (0x474f_0026, probe.isr),
+                (0x474f_0027, probe.isr_after),
+            ] {
+                nv_rs_bringup_note(self.pci, code, value);
+            }
+        }
+        // The bind that follows installs the instance block; the GPC MMU must already name its
+        // debug buffers and the instance block's page directory must be reachable, so this runs
+        // after the probe (which must not disturb the sampled state) and before the golden diag.
+        let mmu_pages = self.program_gpc_mmu_pages();
+        unsafe { nv_rs_bringup_note(self.pci, 0x474f_003e, u32::from(mmu_pages)) };
+        // `gf100_chan_bind` (`0x003000 + id * 8 = 0xc0000000 | inst >> 12`): nouveau binds the
+        // FIFO channel before `gf100_gr_chan_new` generates the golden context, and the FECS
+        // may well require a channel bound for the instance block it is asked to bind. Channel
+        // 0 is written here and the readback noted, so a rejected write is visible too.
+        let chan_word = 0xc000_0000u32 | ((scratch_inst >> 12) as u32 & 0x0fff_ffff);
+        self.wr32(0x00_3000, chan_word);
+        self.flush_bus();
+        unsafe { nv_rs_bringup_note(self.pci, 0x474f_0058, self.rd32(0x00_3000)) };
+        // Bind control matrix, run before the golden diag so a fault from one variant cannot
+        // poison the next: (a) a sparse page directory, (b) the golden page directory with no
+        // WFI pointer, (c) a 4 KiB WFI VA, (d) the real golden image VA. The FECS ISR is
+        // cleared before every push, so each `isr` note belongs to that push alone.
+        if let Some((mailbox, isr)) = self.probe_sparse_instance_bind() {
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x474f_0059, mailbox);
+                nv_rs_bringup_note(self.pci, 0x474f_005a, isr);
+            }
+        }
+        let pdb = self.golden_pdb;
+        if pdb != 0 {
+            let wfi_values = [
+                MAXWELL_GOLDEN_CTX_VA + MAXWELL_GOLDEN_IMAGE_OFFSET,
+                0u64,
+                0x1000u64,
+            ];
+            for (idx, wfi) in wfi_values.iter().enumerate() {
+                let Some(inst) = self.alloc_vram(0x1000, 0x1000) else {
+                    continue;
+                };
+                self.pramin_zero(inst, 0x1000);
+                self.pramin_write32(inst + 0x1c, 1);
+                self.pramin_write32(inst + 0x200, (pdb as u32) & !0xfff);
+                self.pramin_write32(inst + 0x204, ((pdb >> 32) as u32) & 0xff);
+                self.pramin_write32(inst + 0x208, 0xffff_ffff);
+                self.pramin_write32(inst + 0x20c, 0x0000_00ff);
+                self.pramin_write32(inst + 0x210, ((*wfi as u32) & !0xfff) | 0x4);
+                self.pramin_write32(inst + 0x214, ((*wfi >> 32) as u32) & 0xff);
+                self.flush_bus();
+                let word = 0x8000_0000 | (inst >> 12) as u32;
+                let (mailbox, isr) =
+                    nv_rs_core::gpu::gr_golden::probe_bind_word(self, word);
+                let code = 0x474f_005b + (idx as u32) * 2;
+                unsafe {
+                    nv_rs_bringup_note(self.pci, code, mailbox);
+                    nv_rs_bringup_note(self.pci, code + 1, isr);
+                }
+            }
+        }
         let out = nv_rs_core::gpu::gr_golden::create_golden_diag_gm200(
             self,
             scratch_inst,
@@ -7084,10 +7387,134 @@ impl LiveEngine {
             nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STEP, out.step);
             nv_rs_bringup_note(self.pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
             nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STAT, out.gr_status);
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0005,
+                    nv_rs_core::gpu::gr_golden::BIND_MB_FIRST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0006,
+                    nv_rs_core::gpu::gr_golden::BIND_MB_LAST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0008,
+                    nv_rs_core::gpu::gr_golden::BIND_ALT_FIRST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0009,
+                    nv_rs_core::gpu::gr_golden::BIND_ALT_LAST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_0007,
+                    nv_rs_core::gpu::gr_golden::BIND_POLLS
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_000a,
+                    nv_rs_core::gpu::gr_golden::BIND_CTXSW_FIRST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_000b,
+                    nv_rs_core::gpu::gr_golden::BIND_CTXSW_LAST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_000c,
+                    nv_rs_core::gpu::gr_golden::BIND_TRACE_FIRST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x474f_000d,
+                    nv_rs_core::gpu::gr_golden::BIND_TRACE_LAST
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                );
+            }
         }
         // Diagnostic: check whether PRAMIN reads stale DRAM before `NV_UFLUSH_L2_FLUSH_DIRTY`.
         self.flush_l2_and_bus();
+        if out.status == NvStatus::OK {
+            self.pramin_copy(ctx_vram, ctx_region + MAXWELL_GOLDEN_IMAGE_OFFSET, main_sz);
+            self.flush_bus();
+        }
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                0x474f_003f,
+                0x8000_0000 | (scratch_inst >> 12) as u32,
+            );
+            nv_rs_bringup_note(self.pci, 0x474f_0040, self.rd32(0x40_9100));
+            nv_rs_bringup_note(self.pci, 0x474f_0041, self.rd32(0x40_981c));
+            nv_rs_bringup_note(self.pci, 0x474f_0042, self.rd32(0x40_9808));
+            nv_rs_bringup_note(self.pci, 0x474f_0043, self.rd32(0x40_0700));
+            nv_rs_bringup_note(self.pci, 0x474f_0044, self.rd32(0x40_9b00));
+            nv_rs_bringup_note(self.pci, 0x474f_0045, self.rd32(0x40_9800));
+            // Operand control matrix: every method that acks with operand 0 but stays silent
+            // with an instance word points at memory dereference, not at the method id. The
+            // FECS ISR/error registers expose an ucode-level rejection (`E_BAD_FWMTHD`).
+            let inst_word = 0x8000_0000 | (scratch_inst >> 12) as u32;
+            let operands = nv_rs_core::gpu::gr_golden::probe_fecs_operands(self, inst_word);
+            for (code, value) in [
+                (0x474f_0046, operands.bind_zero),
+                (0x474f_0047, operands.bind_inst),
+                (0x474f_0048, operands.set_ctx_zero),
+                (0x474f_0049, operands.set_ctx_inst),
+                (0x474f_004a, operands.golden_save_zero),
+                (0x474f_004b, operands.mailbox0),
+                (0x474f_004c, operands.isr),
+                (0x474f_004d, operands.error),
+                (0x474f_004e, operands.error_addr),
+            ] {
+                nv_rs_bringup_note(self.pci, code, value);
+            }
+            for (code, value) in [
+                (0x474f_004f, nv_rs_core::gpu::gr_golden::CTXSW_CPUCTL_ENTER.load(Ordering::Relaxed)),
+                (0x474f_0050, nv_rs_core::gpu::gr_golden::CTXSW_CPUCTL_CLOCKS.load(Ordering::Relaxed)),
+                (0x474f_0051, nv_rs_core::gpu::gr_golden::CTXSW_CPUCTL_PULSE.load(Ordering::Relaxed)),
+                (0x474f_0052, nv_rs_core::gpu::gr_golden::CTXSW_CPUCTL_EXIT.load(Ordering::Relaxed)),
+                (0x474f_0053, nv_rs_core::gpu::gr_golden::GOLDEN_ISR_RESET.load(Ordering::Relaxed)),
+                (0x474f_0054, nv_rs_core::gpu::gr_golden::GOLDEN_ISR_BIND.load(Ordering::Relaxed)),
+                (0x474f_0055, nv_rs_core::gpu::gr_golden::GOLDEN_ISR_REPLAY.load(Ordering::Relaxed)),
+                (0x474f_0056, nv_rs_core::gpu::gr_golden::GOLDEN_ISR_SAVE.load(Ordering::Relaxed)),
+                (0x474f_0057, nv_rs_core::gpu::gr_golden::GOLDEN_ISR_UNLOAD.load(Ordering::Relaxed)),
+            ] {
+                nv_rs_bringup_note(self.pci, code, value);
+            }
+        }
         out.status == NvStatus::OK
+    }
+
+    /// Control probe: binds an instance whose page directory is zeroed (every VA invalid), to
+    /// separate "the ctxsw walk faults on our mapping" from "the ucode rejects the instance".
+    /// Returns the `(mailbox, isr)` pair; the FECS ISR is cleared before the push.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn probe_sparse_instance_bind(&mut self) -> Option<(u32, u32)> {
+        let pdb = self.alloc_vram(0x2_0000, 0x1000)?;
+        let inst = self.alloc_vram(0x1000, 0x1000)?;
+        self.pramin_zero(pdb, 0x2_0000);
+        self.pramin_zero(inst, 0x1000);
+        self.pramin_write32(inst + 0x1c, 1);
+        self.pramin_write32(inst + 0x200, (pdb as u32) & !0xfff);
+        self.pramin_write32(inst + 0x204, ((pdb >> 32) as u32) & 0xff);
+        self.pramin_write32(inst + 0x208, 0xffff_ffff);
+        self.pramin_write32(inst + 0x20c, 0xff);
+        self.flush_bus();
+        let word = 0x8000_0000 | (inst >> 12) as u32;
+        Some(nv_rs_core::gpu::gr_golden::probe_bind_word(self, word))
     }
 
     /// Maps a 2 MiB VRAM USERD pool into `evo_display`'s Maxwell BAR1 page tables at

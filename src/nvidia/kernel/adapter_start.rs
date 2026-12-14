@@ -1969,10 +1969,17 @@ fn run_legacy_acr_hs_falcon(
             wr_u32(0x20, (wpr_start >> 8) as u32);
             wr_u32(0x24, (wpr_end >> 8) as u32);
             wr_u32(0x28, 1); // region_id = 1
-            wr_u32(0x2c, 0x0c); // read_mask (LSF)
+            // nouveau's gm200_acr_load_setup writes read_mask 0xf, write_mask 0xc.
+            wr_u32(0x2c, 0x0f); // read_mask (LSF)
             wr_u32(0x30, 0x0c); // write_mask (LSF)
             wr_u32(0x34, 0x02); // client_mask (region 1)
-            wr_u32(0x38, (wpr_shadow >> 8) as u32); // shadow_mem_start_address
+            // shadow_mem_start_address is an SRIOV/vGPU field; on a physical GPU it must stay 0,
+            // otherwise the HS looks for a shadow region that does not exist and never halts.
+            wr_u32(0x38, 0); // shadow_mem_start_address = 0
+            {
+                let pci = guard.pci_token();
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0167, (wpr_shadow >> 8) as u32) };
+            }
             wr_u32(0x58, 0);
             wr_u32(0x60, 0);
             wr_u32(0x64, 0);
@@ -2063,14 +2070,33 @@ fn run_legacy_acr_hs_falcon(
     } else {
         guard.write(falcon_base + 0x100, 0x2)?;
     }
+    let mut cpuctl_after = 0u32;
     for _ in 0..200_000 {
-        let cpuctl = guard.read(falcon_base + 0x100)?;
-        if (cpuctl & 0x10) != 0 {
+        cpuctl_after = guard.read(falcon_base + 0x100)?;
+        if (cpuctl_after & 0x10) != 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    guard.read(falcon_base + 0x040)
+    // ACR HS reports its verdict in MAILBOX0 (`base + 0x040`). Read it twice: a single early
+    // sample cannot distinguish "returned 1" from "still running". CPUCTL after the wait says
+    // whether the falcon actually halted (bit 4) or the poll timed out.
+    let mb0 = guard.read(falcon_base + 0x040)?;
+    let pci = guard.pci_token();
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0160, cpuctl_after);
+        nv_rs_bringup_note(pci, 0x4c47_0161, mb0);
+    }
+    unsafe { nv_rs_os_busy_us(5_000) };
+    let mb0_later = guard.read(falcon_base + 0x040)?;
+    let irq = guard.read(falcon_base + 0x014).unwrap_or(0);
+    let dmem0 = guard.read(falcon_base + 0x400).unwrap_or(0);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0162, mb0_later);
+        nv_rs_bringup_note(pci, 0x4c47_0163, irq);
+        nv_rs_bringup_note(pci, 0x4c47_0164, dmem0);
+    }
+    Ok(mb0_later)
 }
 
 const GM200_NETLIST_DESC: u32 = 0x0114_82b8;
@@ -2951,7 +2977,26 @@ fn gm200_boot_acr_and_fecs(
     if phys_top < 0x0400_0000 {
         return Err(-12);
     }
-    let wpr_start = phys_top - 0x0040_0000;
+    // Post-mortem reads at the previous placement (phys_top - 4 MiB = 0xFFC00000) faulted with
+    // `bad0ac0N`, which either means the HS reconfigures the PRAMIN window or that the write
+    // never landed. Place WPR1 low (2 MiB, 0x40000-aligned, far from the VBIOS area) and prove
+    // the write path with a canary before the HS is started.
+    let wpr_start = 0x0020_0000u64;
+    {
+        let pci = guard.pci_token();
+        let canary = 0x5a5a_1234u32.to_le_bytes();
+        let mut ok = 0u32;
+        if gm200_pramin_write_bytes(guard, 0x0020_0000, &canary).is_ok() {
+            let mut back = [0u8; 4];
+            if gm200_pramin_read_bytes(guard, 0x0020_0000, &mut back).is_ok() {
+                ok = u32::from_le_bytes(back);
+            }
+        }
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_0172, ok);
+            nv_rs_bringup_note(pci, 0x4c47_0174, (phys_top >> 20) as u32);
+        }
+    }
     let pmu_hwcfg = guard.read(pmu_ls_start::HWCFG)?;
     let pmu_args_off = pmu_ls_start::dmem_bytes(pmu_hwcfg).wrapping_sub(0x30);
     // Write WPR headers (PMU slot 0, FECS slot 1, GPCCS slot 2, terminator slot 3) and LSB headers
@@ -3074,10 +3119,15 @@ fn gm200_boot_acr_and_fecs(
     let _ = guard.write(0x40_0100, 0xffff_ffff);
     let _ = guard.write(0x2100, 0xffff_ffff);
 
-    // 3. Write composed WPR1 image into shadow VRAM (`wpr_shadow = wpr_start - 1 MiB`) so ACR HS
-    //    locks WPR1, copies shadow -> primary WPR1, verifies LSF signatures, and bootstraps PMU LS.
-    let wpr_shadow = wpr_start.saturating_sub(0x10_0000);
-    gm200_pramin_write_bytes(guard, wpr_shadow, &scratch.wpr_blob[..total_blob])?;
+    // 3. Write the composed WPR1 image into the region the descriptor actually describes.
+    //    Staging it 1 MiB below `wpr_start` (the old shadow address) left `[wpr_start,
+    //    wpr_start + 512 KiB)` holding stale VRAM: the HS read garbage, never verified the LSF
+    //    signatures and never halted (CPUCTL stayed 0 for the whole 200 ms poll). Non-SRIOV
+    //    parts have no shadow region, so the blob belongs at `wpr_start` itself.
+    gm200_pramin_write_bytes(guard, wpr_start, &scratch.wpr_blob[..total_blob])?;
+    let mut wpr_head = [0u8; 4];
+    gm200_pramin_read_bytes(guard, wpr_start, &mut wpr_head)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0168, u32::from_le_bytes(wpr_head)) };
 
     // 4. Release FECS/GPCCS ctxsw reset (`0x409614`) BEFORE replaying `sw_nonctx` and syncing
     //    GPC MMU / FB / LTC config so PRI writes into SYS/GPC/BE units are not dropped while
@@ -3088,8 +3138,25 @@ fn gm200_boot_acr_and_fecs(
     guard.write(0x40_9614, 0x770)?;
     let _ = guard.read(0x40_9614)?;
     unsafe { nv_rs_os_busy_us(10) };
+
+    // Sync GPC MMU (`0x418880`) & FB/LTC config with HUB MMU (`0x100c80`), replay
+    //    `sw_nonctx` (netlist region 6) and re-enable GRFIFO (`0x400500 = 0x10001`).
+    //
+    //    `gf100_gr_init_gpc_mmu` also names the GPC MMU's write/read debug pages in `0x4188b4`/
+    //    `0x4188b8`, and `gm200_fb_init` names the same two pages in `0x100cc8`/`0x100ccc`. There
+    //    is no VRAM allocator at this point, and the top of VRAM does not decode through PRAMIN
+    //    (`0x4c47_003b` measured `0xbad0ac24` at `phys_top - 0x20000`), so the two buffers are
+    //    allocated in the RM heap and named there, in `init_maxwell_golden_ctx`, before the bind
+    //    that needs them.
+    // `gf100_gr_init` clears both `0x400500` bits before the GPC MMU write and the `sw_nonctx`
+    // replay, and re-enables them afterwards.
+    let gr_fifo = guard.read(0x40_0500).unwrap_or(0);
+    let _ = guard.write(0x40_0500, gr_fifo & !0x0001_0001);
     let mmu_now = guard.read(0x10_0c80).unwrap_or(0);
-    let _ = guard.write(0x41_8880, 0xf300_187f & mmu_now);
+    let _ = guard.write(0x41_8880, mmu_now & 1);
+    let _ = guard.write(0x41_88a4, 0x0300_0000);
+    let _ = guard.write(0x41_8888, 0);
+    let _ = guard.write(0x41_888c, 0);
     let _ = guard.write(0x41_8890, 0);
     let _ = guard.write(0x41_8894, 0);
     if let Some(nonctx) = netlist.get(6) {
@@ -3129,6 +3196,19 @@ fn gm200_boot_acr_and_fecs(
     let _ = guard.write(0x40_0500, 0x0001_0001);
     let _ = guard.write(0x40_0100, 0xffff_ffff);
     let _ = guard.write(0x40_013c, 0x0039_01f3);
+    let _ = guard.write(0x40_0124, 0x0000_0002);
+
+    // Plan addendum discriminator, pre-ACR sample: FECS identity/state before the HS bootstrap,
+    // so "the HS started the falcon" is answered by evidence (notes 0x474f 0020..0022).
+    for (code, reg) in [
+        (0x474f_0020u32, 0x40_9100u32), // Falcon CPUCTL, bit 4 = HALTED
+        (0x474f_0021, 0x40_9104),       // Falcon BOOTVEC
+        (0x474f_0022, 0x40_910c),       // Falcon DMACTL
+    ] {
+        if let Ok(value) = guard.read(reg) {
+            unsafe { nv_rs_bringup_note(pci, code, value) };
+        }
+    }
 
     // 5. Run GM200 ACR HS on PMU (`0x10a000`): authenticates WPR1, locks WPR1, bootstraps PMU LS.
     let (acr_bundle, sig_bundle) = ChipId::Gm200.acr_firmware_bundles().ok_or(-22)?;
@@ -3138,7 +3218,7 @@ fn gm200_boot_acr_and_fecs(
         acr_bundle,
         sig_bundle,
         0x10_a000,
-        Some((wpr_start, GM200_WPR1_BYTES, wpr_shadow)),
+        Some((wpr_start, GM200_WPR1_BYTES, 0)),
     )?;
     unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
     if mb0 != 0 {
@@ -3181,6 +3261,17 @@ fn gm200_boot_acr_and_fecs(
         return Err(-110);
     }
     if fecs_ready {
+        // Plan addendum discriminator, post-start sample: the same three registers right after
+        // our CPUCTL start (notes 0x474f 0023..0025), compared with the pre-ACR sample above.
+        for (code, reg) in [
+            (0x474f_0023u32, 0x40_9100u32),
+            (0x474f_0024, 0x40_9104),
+            (0x474f_0025, 0x40_910c),
+        ] {
+            if let Ok(value) = guard.read(reg) {
+                unsafe { nv_rs_bringup_note(pci, code, value) };
+            }
+        }
         // `_nv033527rm` + `_nv032220rm` + `_nv032224rm`: FECS watchdog timeout (`0x409500 = data`,
         // `0x409504 = method 0x21`, no wait), Maxwell host interrupt enable (`0x409c24 = 0xe0000`),
         // and PGRAPH FE/MEMFMT/MME/SKED/DS/PD/SCC HWW ESR enables.
@@ -3750,11 +3841,37 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
         crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
+    } else if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm204 {
+        // GM204 ROM devinit (ported from nvidia-git): PMC reset plus the VBIOS Devinit
+        // application, which takes FB to CSTATUS 0x400 so the capacity probe is real.
+        let got = crate::devinit_bringup::gm204_runtime_vram(&mut guard);
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                0x4c47_0154,
+                match got { Ok(Some(b)) => (b >> 20) as u32, Ok(None) => 0xffff_fffe, Err(e) => e as u32 },
+            )
+        };
+        got.unwrap_or(None)
     } else {
         None
     };
     let probed_vram_bytes = posted_vram.or_else(|| {
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+    });
+    // GM204 on this branch has no ROM devinit, so FB arrives uninitialised: the FBPA decode
+    // is filtered out and 0x100ce0 reads 0, the capacity probe returns None, and the
+    // WPR1/FECS cold-boot block below is skipped without a word (its entry note sits past
+    // the `Some(phys_vram)` let). Assume the card's 4 GiB so the block can be exercised;
+    // note 0x4c47_0153 records that this value is synthetic. The real fix is the ROM
+    // devinit (nvidia-git `gm204_rom_devinit`), which drives CSTATUS 0x400 and a real probe.
+    let probed_vram_bytes = probed_vram_bytes.or_else(|| {
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm204 {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0153, 0x1000) };
+            Some(0x1_0000_0000u64)
+        } else {
+            None
+        }
     });
     // Capacity admission precedes every dependent hardware setup (PCIe and HBM
     // restore/tune below): a cold GP100 with no physical probe fails here with
@@ -3890,7 +4007,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // GM200 full cold-boot path: ACR WPR1 + FECS/GPCCS LS boot + sw_nonctx + size discovery.
         // Place WPR1/PMU at the top of verified physical VRAM and reserve that 8 MiB ceiling above
         // `runtime_vram_bytes` so `vram_limit_mb` cannot cause runtime runlists to overlap live PMU.
-        if runtime && profile.id == ChipId::Gm200 {
+        // GM204 shares GM200's ACR bundles, WPR1 layout and GR LS images in gm20x.fw, so the
+        // same cold-boot path applies (promoted from a GM200-only gate to test the 970).
+        if runtime && matches!(profile.id, ChipId::Gm200 | ChipId::Gm204) {
             if let (Some(phys_vram), Ok(loaded)) = (probed_vram_bytes, &legacy_fw) {
                 if let Ok(pack) = loaded.pack() {
                     let phys_top = phys_vram & !0x000f_ffff;
@@ -3906,6 +4025,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             gm200_scratch = Gm200GrScratchGuard(ptr);
                             let scratch = unsafe { &mut *ptr };
                             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0x10_a000) };
+                            unsafe {
+                                nv_rs_bringup_note(pci, 0x4c47_0150, (phys_vram >> 20) as u32)
+                            };
                             match gm200_boot_acr_and_fecs(
                                 pci,
                                 &mut guard,
@@ -3915,6 +4037,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 &mut gm200_wpr1_locked,
                             ) {
                                 Ok(sz) => {
+                                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0151, sz as u32) };
                                     gm200_fecs_ready = true;
                                     runtime_vram_bytes = vram_bytes
                                         .min(phys_top.saturating_sub(GM200_FIRMWARE_VRAM_RESERVE));
@@ -3925,7 +4048,65 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     return Ok(sz);
                                 }
                                 Err(err) => {
-                                    unsafe { nv_rs_bringup_note(pci, 0x4c47_00a1, err as u32) };
+                                    unsafe {
+                                        nv_rs_bringup_note(pci, 0x4c47_0152, err as u32);
+                                        nv_rs_bringup_note(pci, 0x4c47_00a1, err as u32);
+                                        // gm200_acr_wpr_check: PMU reports the WPR1 window it was
+                                        // given via 0x100cd4 index 2 (start) and 3 (limit + 0x20000).
+                                        // Non-zero start proves the HS parsed the descriptor.
+                                        let _ = guard.write(0x10_0cd4, 2);
+                                        let q_start = guard.read(0x10_0cd4).unwrap_or(0);
+                                        let _ = guard.write(0x10_0cd4, 3);
+                                        let q_end = guard.read(0x10_0cd4).unwrap_or(0);
+                                        unsafe {
+                                            nv_rs_bringup_note(pci, 0x4c47_0165, q_start);
+                                            nv_rs_bringup_note(pci, 0x4c47_0166, q_end);
+                                        }
+                                        // Where did the HS actually get to? If it booted the LS
+                                        // falcons, their CPUCTL/BOOTVEC stop looking like reset.
+                                        for (note, reg) in [
+                                            (0x4c47_0169u32, 0x10_a100u32),
+                                            (0x4c47_016a, 0x10_a104),
+                                            (0x4c47_016b, 0x40_9100),
+                                            (0x4c47_016c, 0x40_9104),
+                                            (0x4c47_016d, 0x41_a100),
+                                            (0x4c47_016e, 0x41_a104),
+                                        ] {
+                                            let v = guard.read(reg).unwrap_or(u32::MAX);
+                                            unsafe { nv_rs_bringup_note(pci, note, v) };
+                                        }
+                                        // First three dwords of the WPR1 image the HS was pointed
+                                        // at (start taken from its own 0x100cd4 report).
+                                        let wstart = u64::from(q_start & 0xffff_ff00) << 8;
+                                        let mut canary = [0u8; 12];
+                                        if gm200_pramin_read_bytes(&mut guard, wstart, &mut canary)
+                                            .is_ok()
+                                        {
+                                            unsafe {
+                                                nv_rs_bringup_note(
+                                                    pci,
+                                                    0x4c47_016f,
+                                                    u32::from_le_bytes([
+                                                        canary[0], canary[1], canary[2], canary[3],
+                                                    ]),
+                                                );
+                                                nv_rs_bringup_note(
+                                                    pci,
+                                                    0x4c47_0170,
+                                                    u32::from_le_bytes([
+                                                        canary[4], canary[5], canary[6], canary[7],
+                                                    ]),
+                                                );
+                                                nv_rs_bringup_note(
+                                                    pci,
+                                                    0x4c47_0171,
+                                                    u32::from_le_bytes([
+                                                        canary[8], canary[9], canary[10], canary[11],
+                                                    ]),
+                                                );
+                                            }
+                                        }
+                                    };
                                     if gm200_wpr1_locked {
                                         if matches!(
                                             gm200_acr_unload_verified(pci, &mut guard, &pack),
@@ -3991,10 +4172,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
 
+        // GM204: the GR/FECS aperture does not decode (`0xbadf1200`) until its
+        // PMC_ENABLE gate is set, the same class of gate the PMU needs (bit 13).
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_000b, guard.read(0x200).unwrap_or(0xffff_ffff));
+            if let Ok(pmc) = guard.read(0x200) {
+                let _ = guard.write(0x200, pmc | 0x1000 | 0x100);
+            }
+            nv_rs_bringup_note(pci, 0x4c47_000c, guard.read(0x200).unwrap_or(0xffff_ffff));
+        }
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
         let fecs_ops =
             pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
         let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+        // GM204 diagnostic: what did FECS actually answer for DISCOVER_IMAGE_SIZE?
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0009, fecs_size) };
         let main_ctx_size = if fecs_size >= 0x1000
             && fecs_size != u32::MAX
             && (fecs_size & 0xffff_0000) != 0xbadf_0000
@@ -4094,6 +4286,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 return Err(act_err);
             }
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            nv_rs_bringup_note(pci, 0x4c47_000a, u32::from(gm200_fecs_ready));
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             let mut park_err: Option<i32> = None;
             loop {
