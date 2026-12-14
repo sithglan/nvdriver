@@ -54,6 +54,9 @@ pub const GV100_MAX_SUBCTX: u32 = 64;
 
 pub const SCC_RM_BUNDLE_CB_BASE: u32 = 0x40_8004;
 pub const SCC_RM_BUNDLE_CB_SIZE: u32 = 0x40_8008;
+/// `gf100_grctx_generate`: "Init SCC RAM" (`0x40802c = 1`), written inside the context-switch
+/// reset window immediately before the context allocation and the FECS bind.
+pub const SCC_RAM_INIT: u32 = 0x40_802c;
 pub const SCC_RM_PAGEPOOL_BASE: u32 = 0x40_800c;
 pub const SCC_RM_PAGEPOOL: u32 = 0x40_8010;
 pub const GPCS_SWDX_RM_BUNDLE_CB_BASE: u32 = 0x41_8e24;
@@ -89,6 +92,27 @@ pub static BIND_POLLS: AtomicU32 = AtomicU32::new(0);
 /// so on Maxwell2 the status may be deposited here instead.
 pub static BIND_ALT_FIRST: AtomicU32 = AtomicU32::new(0);
 pub static BIND_ALT_LAST: AtomicU32 = AtomicU32::new(0);
+/// `0x409804` and `0x40981c` right after the bind push and at the end of the poll window, so a
+/// reply latched in the `ctrl_ctxsw` mailbox or a ctxsw trace word is not mistaken for silence.
+pub static BIND_CTXSW_FIRST: AtomicU32 = AtomicU32::new(0);
+pub static BIND_CTXSW_LAST: AtomicU32 = AtomicU32::new(0);
+pub static BIND_TRACE_FIRST: AtomicU32 = AtomicU32::new(0);
+pub static BIND_TRACE_LAST: AtomicU32 = AtomicU32::new(0);
+/// FECS `CPUCTL` (`0x409100`) sampled between the sub-steps of `ctxsw_reset`. The ACR leaves
+/// it at `0x60` (alias-enable plus one status bit); after the reset pulse it reads `0x40`, so
+/// these samples locate which write deasserts that status bit.
+pub static CTXSW_CPUCTL_ENTER: AtomicU32 = AtomicU32::new(0);
+pub static CTXSW_CPUCTL_CLOCKS: AtomicU32 = AtomicU32::new(0);
+pub static CTXSW_CPUCTL_PULSE: AtomicU32 = AtomicU32::new(0);
+pub static CTXSW_CPUCTL_EXIT: AtomicU32 = AtomicU32::new(0);
+/// FECS interrupt/error status (`0x409c18`) sampled between the golden sub-steps. The ACR
+/// leaves it clear (`474f0026 = 0`) and the probe does not set it (`474f0027 = 0`), so a
+/// non-zero value here names the first sub-step that faults the ucode.
+pub static GOLDEN_ISR_RESET: AtomicU32 = AtomicU32::new(0);
+pub static GOLDEN_ISR_BIND: AtomicU32 = AtomicU32::new(0);
+pub static GOLDEN_ISR_REPLAY: AtomicU32 = AtomicU32::new(0);
+pub static GOLDEN_ISR_SAVE: AtomicU32 = AtomicU32::new(0);
+pub static GOLDEN_ISR_UNLOAD: AtomicU32 = AtomicU32::new(0);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
 
 pub(crate) const MAX_POLLS: u32 = 2_000_000; // 2000 ms at 1 us per poll, as nouveau
@@ -186,6 +210,7 @@ pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
 /// `_nv031734rm` (slot `+0xf70`): halt FE ctxsw, force FECS/GPCCS/BE clocks,
 /// assert & release ctxsw reset (`0x409614 = 0x70` -> `0x770`), restore clocks, unhalt FE.
 pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
+    CTXSW_CPUCTL_ENTER.store(io.read32(FECS_CPUCTL), Ordering::Relaxed);
     io.write32(FE_CTXSW_USER_STATE, 0x12);
     let mut halted = false;
     for _ in 0..MAX_POLLS {
@@ -237,12 +262,14 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     let _ = io.read32(BE_FORCE_CLK);
 
     // Slot +0x11a0 (_nv033330rm): ctxsw reset pulse (3 us + readback each).
+    CTXSW_CPUCTL_CLOCKS.store(io.read32(FECS_CPUCTL), Ordering::Relaxed);
     io.write32(FECS_CTXSW_RESET_CTL, 0x70);
     io.delay_us(3);
     let _ = io.read32(FECS_CTXSW_RESET_CTL);
     io.write32(FECS_CTXSW_RESET_CTL, 0x770);
     io.delay_us(3);
     let _ = io.read32(FECS_CTXSW_RESET_CTL);
+    CTXSW_CPUCTL_PULSE.store(io.read32(FECS_CPUCTL), Ordering::Relaxed);
 
     // Slot +0x1240(0) (_nv031731rm): clear force-clock bit 4 + readback.
     let mut cleanup_ok = true;
@@ -272,6 +299,7 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
             return TIMEOUT;
         }
         if (state & 0x10) == 0 {
+            CTXSW_CPUCTL_EXIT.store(io.read32(FECS_CPUCTL), Ordering::Relaxed);
             return NvStatus::OK;
         }
         io.delay_us(1);
@@ -282,6 +310,11 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
 /// `_nv031605rm` for a video-memory instance block.
 pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     fecs_bind_with_aperture(io, inst_block_phys, Aperture::Video)
+}
+
+fn bind_tail<I: Io>(io: &mut I) {
+    BIND_CTXSW_LAST.store(io.read32(FECS_CTXSW_STATUS), Ordering::Relaxed);
+    BIND_TRACE_LAST.store(io.read32(FECS_CTXSW_TRACE), Ordering::Relaxed);
 }
 
 /// `_nv031605rm`: clears `0x409840 = 0x30`, submits FECS method `0x03` with
@@ -296,8 +329,21 @@ pub fn fecs_bind_with_aperture<I: Io>(
     // code wrote 0x30 to a different register (0x409840) and then compared for equality.
     let stat = io.read32(FECS_MAILBOX0);
     io.write32(FECS_MAILBOX0, stat & !0x30);
+    // Diagnostic only, not in the original: `probe_fecs_state` leaves `0x409804` at the `0x39`
+    // ctxsw ack, so a bind ack deposited in that register would be indistinguishable from it.
+    // Clearing it makes "did bind reply at all, and where" observable. `0` is the idle value
+    // `gf100_gr_fecs_ctrl_ctxsw` itself writes before a push.
+    io.write32(FECS_CTXSW_STATUS, 0);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
+    // Independent observation channels: the `ctrl_ctxsw` mailbox (`0x409804`) and the ctxsw
+    // trace word (`0x40981c`). Sampled once after the push and again when the window closes.
+    let ctxsw = io.read32(FECS_CTXSW_STATUS);
+    let trace = io.read32(FECS_CTXSW_TRACE);
+    BIND_CTXSW_FIRST.store(ctxsw, Ordering::Relaxed);
+    BIND_CTXSW_LAST.store(ctxsw, Ordering::Relaxed);
+    BIND_TRACE_FIRST.store(trace, Ordering::Relaxed);
+    BIND_TRACE_LAST.store(trace, Ordering::Relaxed);
     let mut first = true;
     let mut alt_first = true;
     for _ in 0..MAX_POLLS {
@@ -317,9 +363,11 @@ pub fn fecs_bind_with_aperture<I: Io>(
         // `0x409040` is sampled for diagnostics only: on GM204 it stayed 0 for the whole window,
         // so it must not decide the verdict (the status register is `0x409800`).
         if mb0 == u32::MAX {
+            bind_tail(io);
             return TIMEOUT;
         }
         if is_pri_error(mb0) {
+            bind_tail(io);
             return TIMEOUT;
         }
         if mb0 & 0x20 != 0 {
@@ -330,6 +378,7 @@ pub fn fecs_bind_with_aperture<I: Io>(
         }
         io.delay_us(1);
     }
+    bind_tail(io);
     TIMEOUT
 }
 
@@ -388,6 +437,171 @@ pub fn fecs_unload_ctx<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     let cur = io.read32(GR_CUR_CTX);
     io.write32(GR_CUR_CTX, cur & 0x7fff_ffff);
     st
+}
+
+/// Falcon `FECS` identity/state registers sampled by the Maxwell2 discriminator.
+pub const FECS_CPUCTL: u32 = 0x40_9100;
+pub const FECS_BOOTVEC: u32 = 0x40_9104;
+pub const FECS_DMACTL: u32 = 0x40_910c;
+/// Falcon `FECS` reglist operand register (`gf100_gr_fecs_set_reglist_*`).
+pub const FECS_REGLIST_OPERAND: u32 = 0x40_9810;
+/// `gf100_gr_fecs_ctrl_ctxsw` reply register (a second method mailbox; `0x409500` is the data).
+pub const FECS_CTXSW_STATUS: u32 = 0x40_9804;
+/// `gf100_gr_chsw_load` context-switch trace register (firmware path reads bit `0x00080000`).
+pub const FECS_CTXSW_TRACE: u32 = 0x40_981c;
+/// FECS interrupt/error status (`gf100_gr_ctxctl_isr`).
+pub const FECS_IRQ_STATUS: u32 = 0x40_9c18;
+/// FECS ucode error code; `E_BAD_FWMTHD` names a rejected method.
+pub const FECS_ERROR_CODE: u32 = 0x40_9814;
+/// FECS interrupt clear (`gf100_gr_ctxctl_isr` writes back the serviced bits).
+pub const FECS_ISR_CLEAR: u32 = 0x40_9c20;
+/// The FECS ISR bit raised by the golden-context `bind` push.
+pub const FECS_ISR_CTXSW_FAULT: u32 = 0x0001_0000;
+/// FECS error address (`subc << 16 | mthd << 2`) for the `E_BAD_FWMTHD` case.
+pub const FECS_ERROR_ADDR: u32 = 0x40_980c;
+
+/// `gf100_gr_fecs_discover_reglist_image_size`: operand `1`, reply in `0x409800`.
+pub const FECS_METHOD_DISCOVER_REGLIST_SIZE: u32 = 0x30;
+/// `gf100_gr_fecs_set_reglist_bind_instance`: operand in `0x409810`, reply `== 1`.
+pub const FECS_METHOD_REGLIST_BIND_INSTANCE: u32 = 0x31;
+/// `gf100_gr_fecs_set_reglist_virtual_address`: operand in `0x409810`, reply `== 1`.
+pub const FECS_METHOD_REGLIST_VIRTUAL_ADDRESS: u32 = 0x32;
+/// `gf100_gr_fecs_ctrl_ctxsw`: stop (`0x38`) / start (`0x39`) context switching.
+pub const FECS_METHOD_CTXSW_STOP: u32 = 0x38;
+pub const FECS_METHOD_CTXSW_START: u32 = 0x39;
+
+/// Discriminator poll window: 100 ms at 1 us per poll. A live falcon acknowledges in
+/// microseconds; the observed failure mode stayed frozen for the full 2 s `MAX_POLLS` window.
+/// Four probes therefore cost at most ~0.4 s of busy-wait instead of 8 s.
+pub(crate) const DISCRIMINATOR_POLLS: u32 = 100_000;
+
+/// Falcon identity/state and method-mailbox acknowledgements sampled by the Maxwell2
+/// discriminator (plan addendum). A zero acknowledgement field means the ACR-loaded
+/// `_nv031605rm` instance did not service MMIO during the probe window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FecsProbe {
+    pub cpuctl: u32,
+    pub bootvec: u32,
+    pub dmactl: u32,
+    /// Reply to method `0x30` (reglist image size), `0` on timeout.
+    pub reglist_size: u32,
+    /// Reply to method `0x31` (bind instance), `0` on timeout.
+    pub bind_instance: u32,
+    /// Reply to method `0x32` (virtual address), `0` on timeout.
+    pub reglist_va: u32,
+    /// Reply to method `0x38` (stop ctxsw), `0` on timeout.
+    pub ctxsw_stop: u32,
+    /// Reply to method `0x39` (start ctxsw), `0` on timeout.
+    pub ctxsw_start: u32,
+    /// Last raw `0x409800` read, so a latched-but-ignored operand stays visible.
+    pub mailbox0: u32,
+    /// FECS interrupt/error status at probe entry. A non-zero value here predates the golden
+    /// attempt, so it names a fault left behind by the ACR bootstrap rather than by `bind`.
+    pub isr: u32,
+    /// FECS interrupt/error status after the probe's own method pushes. A non-zero value means
+    /// the probe itself faults the ucode, so the golden sequence must not be blamed.
+    pub isr_after: u32,
+}
+
+/// Pushes one FECS method with `data` and returns the first non-zero `0x409800` value.
+fn fecs_method_reply<I: Io>(io: &mut I, method: u32, data: u32) -> u32 {
+    io.write32(FECS_MAILBOX0, 0);
+    io.write32(FECS_METHOD_DATA, data);
+    io.write32(FECS_METHOD_PUSH, method);
+    for _ in 0..DISCRIMINATOR_POLLS {
+        let mb0 = io.read32(FECS_MAILBOX0);
+        if mb0 != 0 {
+            return mb0;
+        }
+        io.delay_us(1);
+    }
+    0
+}
+
+/// `gf100_gr_fecs_ctrl_ctxsw`: reply lands in `0x409804`, not `0x409800`.
+fn fecs_ctrl_ctxsw<I: Io>(io: &mut I, method: u32) -> u32 {
+    io.write32(FECS_CTXSW_STATUS, u32::MAX);
+    io.write32(FECS_MAILBOX0, 0);
+    io.write32(FECS_METHOD_DATA, u32::MAX);
+    io.write32(FECS_METHOD_PUSH, method);
+    for _ in 0..DISCRIMINATOR_POLLS {
+        let status = io.read32(FECS_CTXSW_STATUS);
+        if status != u32::MAX && status != 0 {
+            return status;
+        }
+        io.delay_us(1);
+    }
+    0
+}
+
+/// Plan addendum discriminator: is the ACR-loaded GR falcon alive and method-capable, or
+/// inert? Samples `CPUCTL`/`BOOTVEC`/`DMACTL`, then probes the three reglist methods
+/// (`0x30`, `0x31`, `0x32`) and the `0x38`/`0x39` context-switch controls. A non-zero ack
+/// means the ACR image is serving MMIO, so a PIO reload would double-boot a running falcon.
+///
+/// The reglist operands are `0`, matching `gf100_gr_fecs_elpg_bind`, the only caller in
+/// nouveau; the value does not affect whether the falcon acknowledges.
+#[inline(never)]
+pub fn probe_fecs_state<I: Io>(io: &mut I) -> FecsProbe {
+    let mut out = FecsProbe {
+        cpuctl: io.read32(FECS_CPUCTL),
+        bootvec: io.read32(FECS_BOOTVEC),
+        dmactl: io.read32(FECS_DMACTL),
+        isr: io.read32(FECS_IRQ_STATUS),
+        ..FecsProbe::default()
+    };
+    out.reglist_size = fecs_method_reply(io, FECS_METHOD_DISCOVER_REGLIST_SIZE, 1);
+    io.write32(FECS_REGLIST_OPERAND, 0);
+    out.bind_instance = fecs_method_reply(io, FECS_METHOD_REGLIST_BIND_INSTANCE, 1);
+    io.write32(FECS_REGLIST_OPERAND, 0);
+    out.reglist_va = fecs_method_reply(io, FECS_METHOD_REGLIST_VIRTUAL_ADDRESS, 1);
+    out.mailbox0 = io.read32(FECS_MAILBOX0);
+    out.ctxsw_stop = fecs_ctrl_ctxsw(io, FECS_METHOD_CTXSW_STOP);
+    // Restore the running state the ACR bootstrap left behind, and record its ack too.
+    out.ctxsw_start = fecs_ctrl_ctxsw(io, FECS_METHOD_CTXSW_START);
+    out.isr_after = io.read32(FECS_IRQ_STATUS);
+    out
+}
+
+/// A control matrix for the operand-carrying ctxctl methods. Every method that acks during
+/// `probe_fecs_state` is pushed with operand `0`; methods `0x01` (set context pointer) and
+/// `0x03` (bind) are also pushed with the real instance word. `0x409c18` and `0x409814` are
+/// the FECS interrupt status and ucode error code (`gf100_gr_ctxctl_isr`), so a rejected
+/// method is visible even when the mailbox stays silent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FecsOperandProbe {
+    pub bind_zero: u32,
+    pub bind_inst: u32,
+    pub set_ctx_zero: u32,
+    pub set_ctx_inst: u32,
+    pub golden_save_zero: u32,
+    pub mailbox0: u32,
+    pub isr: u32,
+    pub error: u32,
+    pub error_addr: u32,
+}
+
+pub fn probe_fecs_operands<I: Io>(io: &mut I, inst_word: u32) -> FecsOperandProbe {
+    FecsOperandProbe {
+        bind_zero: fecs_method_reply(io, 0, FECS_METHOD_BIND),
+        set_ctx_zero: fecs_method_reply(io, 0, FECS_METHOD_SAVE),
+        golden_save_zero: fecs_method_reply(io, 0, FECS_METHOD_GOLDEN_SAVE),
+        set_ctx_inst: fecs_method_reply(io, inst_word, FECS_METHOD_SAVE),
+        bind_inst: fecs_method_reply(io, inst_word, FECS_METHOD_BIND),
+        mailbox0: io.read32(FECS_MAILBOX0),
+        isr: io.read32(FECS_IRQ_STATUS),
+        error: io.read32(FECS_ERROR_CODE),
+        error_addr: io.read32(FECS_ERROR_ADDR),
+    }
+}
+
+/// A single `bind` push with an arbitrary instance word, for control experiments that need to
+/// vary only the instance block. Clears the FECS ISR first so the returned flags belong to this
+/// push alone, and returns `(mailbox, isr)` without the 2 s `MAX_POLLS` window.
+pub fn probe_bind_word<I: Io>(io: &mut I, word: u32) -> (u32, u32) {
+    io.write32(FECS_ISR_CLEAR, FECS_ISR_CTXSW_FAULT);
+    let mailbox = fecs_method_reply(io, word, FECS_METHOD_BIND);
+    (mailbox, io.read32(FECS_IRQ_STATUS))
 }
 
 /// `_nv033774rm(..., 0)` + `_nv031689rm` (Rows 9-10 of `_nv033275rm`):
@@ -1198,23 +1412,35 @@ fn create_golden_diag_impl<I: Io>(
         return finish(io, st, 1);
     }
     let st = ctxsw_reset(io);
+    GOLDEN_ISR_RESET.store(io.read32(FECS_IRQ_STATUS), Ordering::Relaxed);
     if st != NvStatus::OK {
         return finish(io, st, 2);
     }
+    if is_gm200 {
+        // `gf100_grctx_generate` writes "Init SCC RAM" inside the reset window, before the
+        // context allocation and the FECS bind. The ACR-loaded GM200 falcon acknowledges
+        // `0x30`/`0x31`/`0x32`/`0x38`/`0x39` without it but never method `0x03` (observed
+        // discriminator run 2026-12-14 16:07).
+        io.write32(SCC_RAM_INIT, 1);
+    }
     let st = fecs_bind(io, inst_block_phys);
+    GOLDEN_ISR_BIND.store(io.read32(FECS_IRQ_STATUS), Ordering::Relaxed);
     if st != NvStatus::OK {
         return finish(io, st, 3);
     }
     let (st, sub) = replay_init_lists_impl(io, regions, global_cbs, is_gm200);
+    GOLDEN_ISR_REPLAY.store(io.read32(FECS_IRQ_STATUS), Ordering::Relaxed);
     if st != NvStatus::OK {
         return finish(io, st, sub);
     }
     let st = fecs_golden_save(io, inst_block_phys);
+    GOLDEN_ISR_SAVE.store(io.read32(FECS_IRQ_STATUS), Ordering::Relaxed);
     if st != NvStatus::OK {
         return finish(io, st, 5);
     }
     // `_nv033702rm`: unload scratch context and clear GR_CUR_CTX valid bit 31.
     let st = fecs_unload_ctx(io, inst_block_phys);
+    GOLDEN_ISR_UNLOAD.store(io.read32(FECS_IRQ_STATUS), Ordering::Relaxed);
     if st != NvStatus::OK {
         return finish(io, st, 6);
     }
@@ -1361,6 +1587,10 @@ mod tests {
             gr.writes,
             [
                 (FECS_MAILBOX0, 0u32),
+                // Diagnostic clear of the `ctrl_ctxsw` reply register before the push. Not in
+                // `gf100_gr_fecs_bind_pointer`; it exists so a bind ack written to `0x409804`
+                // cannot be confused with the preceding `0x39` probe ack.
+                (FECS_CTXSW_STATUS, 0u32),
                 (FECS_METHOD_DATA, 0xb008_0000),
                 (FECS_METHOD_PUSH, FECS_METHOD_BIND),
             ]
@@ -1722,5 +1952,104 @@ mod tests {
             halt_err.writes.as_slice(),
             &[(FE_CTXSW_USER_STATE, 0x12), (FE_CTXSW_USER_STATE, 0x10)]
         );
+    }
+
+    /// Discriminator: a falcon that services the reglist and ctxsw methods must report every
+    /// acknowledgement; a silent falcon must report all-zero acknowledgements while still
+    /// surfacing the identity registers and the last `0x409800` read.
+    #[test]
+    fn fecs_discriminator_reports_acks_and_silence() {
+        struct AckGr {
+            reglist_size: u32,
+            mailbox0: u32,
+            ctxsw: u32,
+        }
+        impl Io for AckGr {
+            fn read32(&mut self, offset: u32) -> u32 {
+                match offset {
+                    FECS_CPUCTL => 0x0010_0000,
+                    FECS_BOOTVEC => 0x0000_0400,
+                    FECS_DMACTL => 0x0000_0001,
+                    FECS_MAILBOX0 => self.mailbox0,
+                    FECS_CTXSW_STATUS => self.ctxsw,
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                match offset {
+                    FECS_MAILBOX0 => self.mailbox0 = 0,
+                    FECS_METHOD_PUSH => {
+                        self.mailbox0 = match value {
+                            FECS_METHOD_DISCOVER_REGLIST_SIZE => self.reglist_size,
+                            FECS_METHOD_REGLIST_BIND_INSTANCE
+                            | FECS_METHOD_REGLIST_VIRTUAL_ADDRESS => 1,
+                            _ => 0,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        let mut ack = AckGr {
+            reglist_size: 0x100,
+            mailbox0: 0,
+            ctxsw: 1,
+        };
+        assert_eq!(
+            probe_fecs_state(&mut ack),
+            FecsProbe {
+                cpuctl: 0x0010_0000,
+                bootvec: 0x0000_0400,
+                dmactl: 0x0000_0001,
+                reglist_size: 0x100,
+                bind_instance: 1,
+                reglist_va: 1,
+                ctxsw_stop: 1,
+                ctxsw_start: 1,
+                mailbox0: 1,
+                isr: 0,
+                isr_after: 0,
+            }
+        );
+
+        struct SilentGr;
+        impl Io for SilentGr {
+            fn read32(&mut self, _offset: u32) -> u32 {
+                0
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        assert_eq!(probe_fecs_state(&mut SilentGr), FecsProbe::default());
+    }
+
+    /// GM200 parity: `gf100_grctx_generate` initialises SCC RAM after the context-switch reset
+    /// and before the FECS bind. Order matters: the ACR-loaded falcon refused method `0x03`
+    /// until this write was present (discriminator run 2026-12-14 16:07).
+    #[test]
+    fn gm200_golden_writes_scc_ram_init_between_reset_and_bind() {
+        let regions = GoldenRegions::default();
+        let global_cbs = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_6000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0020_0000,
+            attrib_cb_va: 0x1_0100_0000,
+            attrib_cb_size: 0x98_2c00,
+        };
+        let mut gr = FakeGr::new();
+        let out = create_golden_diag_gm200(&mut gr, 0x7_fdb9_0000, &regions, &global_cbs);
+        assert_eq!(out.status, NvStatus::OK);
+        let init = gr
+            .writes
+            .iter()
+            .position(|&(a, v)| a == SCC_RAM_INIT && v == 1)
+            .expect("SCC RAM init write");
+        let bind = gr
+            .writes
+            .iter()
+            .position(|&(a, v)| a == FECS_METHOD_PUSH && v == FECS_METHOD_BIND)
+            .expect("FECS bind push");
+        assert!(init < bind, "SCC RAM init must precede the FECS bind");
     }
 }

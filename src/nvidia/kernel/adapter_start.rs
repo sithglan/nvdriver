@@ -3138,8 +3138,25 @@ fn gm200_boot_acr_and_fecs(
     guard.write(0x40_9614, 0x770)?;
     let _ = guard.read(0x40_9614)?;
     unsafe { nv_rs_os_busy_us(10) };
+
+    // Sync GPC MMU (`0x418880`) & FB/LTC config with HUB MMU (`0x100c80`), replay
+    //    `sw_nonctx` (netlist region 6) and re-enable GRFIFO (`0x400500 = 0x10001`).
+    //
+    //    `gf100_gr_init_gpc_mmu` also names the GPC MMU's write/read debug pages in `0x4188b4`/
+    //    `0x4188b8`, and `gm200_fb_init` names the same two pages in `0x100cc8`/`0x100ccc`. There
+    //    is no VRAM allocator at this point, and the top of VRAM does not decode through PRAMIN
+    //    (`0x4c47_003b` measured `0xbad0ac24` at `phys_top - 0x20000`), so the two buffers are
+    //    allocated in the RM heap and named there, in `init_maxwell_golden_ctx`, before the bind
+    //    that needs them.
+    // `gf100_gr_init` clears both `0x400500` bits before the GPC MMU write and the `sw_nonctx`
+    // replay, and re-enables them afterwards.
+    let gr_fifo = guard.read(0x40_0500).unwrap_or(0);
+    let _ = guard.write(0x40_0500, gr_fifo & !0x0001_0001);
     let mmu_now = guard.read(0x10_0c80).unwrap_or(0);
-    let _ = guard.write(0x41_8880, 0xf300_187f & mmu_now);
+    let _ = guard.write(0x41_8880, mmu_now & 1);
+    let _ = guard.write(0x41_88a4, 0x0300_0000);
+    let _ = guard.write(0x41_8888, 0);
+    let _ = guard.write(0x41_888c, 0);
     let _ = guard.write(0x41_8890, 0);
     let _ = guard.write(0x41_8894, 0);
     if let Some(nonctx) = netlist.get(6) {
@@ -3179,6 +3196,19 @@ fn gm200_boot_acr_and_fecs(
     let _ = guard.write(0x40_0500, 0x0001_0001);
     let _ = guard.write(0x40_0100, 0xffff_ffff);
     let _ = guard.write(0x40_013c, 0x0039_01f3);
+    let _ = guard.write(0x40_0124, 0x0000_0002);
+
+    // Plan addendum discriminator, pre-ACR sample: FECS identity/state before the HS bootstrap,
+    // so "the HS started the falcon" is answered by evidence (notes 0x474f 0020..0022).
+    for (code, reg) in [
+        (0x474f_0020u32, 0x40_9100u32), // Falcon CPUCTL, bit 4 = HALTED
+        (0x474f_0021, 0x40_9104),       // Falcon BOOTVEC
+        (0x474f_0022, 0x40_910c),       // Falcon DMACTL
+    ] {
+        if let Ok(value) = guard.read(reg) {
+            unsafe { nv_rs_bringup_note(pci, code, value) };
+        }
+    }
 
     // 5. Run GM200 ACR HS on PMU (`0x10a000`): authenticates WPR1, locks WPR1, bootstraps PMU LS.
     let (acr_bundle, sig_bundle) = ChipId::Gm200.acr_firmware_bundles().ok_or(-22)?;
@@ -3231,6 +3261,17 @@ fn gm200_boot_acr_and_fecs(
         return Err(-110);
     }
     if fecs_ready {
+        // Plan addendum discriminator, post-start sample: the same three registers right after
+        // our CPUCTL start (notes 0x474f 0023..0025), compared with the pre-ACR sample above.
+        for (code, reg) in [
+            (0x474f_0023u32, 0x40_9100u32),
+            (0x474f_0024, 0x40_9104),
+            (0x474f_0025, 0x40_910c),
+        ] {
+            if let Ok(value) = guard.read(reg) {
+                unsafe { nv_rs_bringup_note(pci, code, value) };
+            }
+        }
         // `_nv033527rm` + `_nv032220rm` + `_nv032224rm`: FECS watchdog timeout (`0x409500 = data`,
         // `0x409504 = method 0x21`, no wait), Maxwell host interrupt enable (`0x409c24 = 0xe0000`),
         // and PGRAPH FE/MEMFMT/MME/SKED/DS/PD/SCC HWW ESR enables.
