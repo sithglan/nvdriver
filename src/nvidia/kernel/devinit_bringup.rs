@@ -8,6 +8,7 @@
 //! executes them on the PMU Falcon via `acr_unload::launch_hs` (`_nv052043rm`).
 use core::{ffi::c_void, mem, ptr::NonNull, slice};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::vbios_pmu;
 use nv_rs_core::{
     dma::{Backend, BackendError, Backing, DeviceMapping},
     gpu::{
@@ -849,4 +850,245 @@ pub(crate) fn gp104_runtime_vram(
         reconcile_gp104_bus(guard)?;
     }
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
+}
+
+// --- GM204 ROM devinit, ported from nvidia-git (proven in-kernel on 0x13c2) ---
+
+#[cfg(not(nv_rs_edu_guest))]
+pub fn pmc_sweep_control(guard: &mut LockedGpuRegisters) {
+    let pci = guard.pci_token();
+    let mut io = DevinitIo {
+        guard,
+        monotonic_timeout: true,
+    };
+    let before = vbios_pmu::peek_device(&mut io, 0x200).unwrap_or(0xffff_ffff);
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0068, before) };
+    for (index, bit) in [0x200u32, 0x400, 0x800, 0x2000, 0x8000, 0x10000]
+        .iter()
+        .enumerate()
+    {
+        let (enable, reset) =
+            vbios_pmu::try_pmc_bit(&mut io, *bit).unwrap_or((0xffff_ffff, 0xffff_ffff));
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4449_0069 + index as u32 * 2, enable);
+            nv_rs_bringup_note(pci, 0x4449_006a + index as u32 * 2, reset);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm204_vram_bytes(guard: &mut LockedGpuRegisters) -> Option<u64> {
+    // Maxwell2 sizes VRAM from the FBPA geometry (`VramSizing::MaxwellFbpa { gm20x: true }`).
+    // The previous body passed `|_| Some(raw)` as the register reader, so every FBPA/CSTATUS
+    // read returned the single value from `0x100ce0`; `num_fbpas` then decoded to 0 and the
+    // capacity always came back `None`, even after Devinit completed.
+    let fbpa = {
+        let mut read32 = |reg: u32| guard.read(reg).ok();
+        nv_rs_core::mmu::vram::read_maxwell_fb_bytes(true, &mut read32)
+    };
+    if fbpa.is_some() {
+        return fbpa;
+    }
+    // RM programs `0x100ce0` later, so it is only a fallback here.
+    let raw = guard.read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE).ok()?;
+    if raw == u32::MAX || raw >> 20 == 0xbad {
+        return None;
+    }
+    Some(nv_rs_core::mmu::vram::maxwell_local_memory_range_bytes(raw))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub fn gm204_runtime_vram(
+    guard: &mut LockedGpuRegisters,
+) -> Result<Option<u64>, i32> {
+    let progress = guard.devinit_progress().get();
+    if vbios_devinit::gp104_posted(guard).ok_or(-5)? && progress != DevinitProgress::LaunchIncomplete
+    {
+        reconcile_gp104_bus(guard)?;
+        match gm204_vram_bytes(guard) {
+            Some(bytes) => return Ok(Some(bytes)),
+            // Posted, but the geometry decode is unusable (on GM204 `0x100ce0` reads 0,
+            // so `read_vram_bytes_for_family` rejects it). FB is not actually up yet:
+            // fall through to the ROM Devinit instead of reporting no capacity.
+            None => unsafe {
+                nv_rs_bringup_note(guard.pci_token(), 0x4c47_0155, 0xdead_0001)
+            },
+        }
+    }
+    let prom = capture_gp104_prom(guard)?;
+    unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0156, 1) };
+    gm204_rom_devinit(guard, prom.as_slice())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm204_rom_devinit(
+    guard: &mut LockedGpuRegisters,
+    prom: &[u8],
+) -> Result<Option<u64>, i32> {
+    let pci = guard.pci_token();
+    let mut io = DevinitIo {
+        guard,
+        monotonic_timeout: true,
+    };
+    io.guard
+        .devinit_progress()
+        .set(DevinitProgress::LaunchIncomplete);
+    // The userspace runner that reaches Devinit completion (`0x2240c` bit 1,
+    // FB CSTATUS 0x400) never calls this preparation: it resets the PMU
+    // through `PMC_ENABLE` and uploads. On GM204 the preparation writes the
+    // PBUS/FB interrupt and timeout registers the application does not expect,
+    // so it is skipped here. Set true to restore the Pascal sequence.
+    const PREPARE_DEVINIT: bool = false;
+    if PREPARE_DEVINIT && vbios_devinit::gp104_prepare_devinit(&mut io, false).is_err() {
+        return Err(-5);
+    }
+    // PMU page state after our devinit preparation, before the PMU is touched.
+    let pci = io.guard.pci_token();
+    for (note, offset) in [
+        (0x4449_0064u32, vbios_pmu::ITFEN),
+        (0x4449_0065, vbios_pmu::ICD_COMMAND),
+        (0x4449_0066, 0x100u32),
+        (0x4449_0067, 0x1700u32),
+    ] {
+        let raw = if offset == 0x1700 {
+            io.guard.read(offset).unwrap_or(0xffff_ffff)
+        } else {
+            io.guard.read(0x10_a000 + offset).unwrap_or(0xffff_ffff)
+        };
+        unsafe { nv_rs_bringup_note(pci, note, raw) };
+    }
+    let rom = vbios_pmu::Rom::new(prom);
+    let reset_state = vbios_pmu::reset_state(&mut io).unwrap_or(0xffff_ffff);
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0018, reset_state) };
+    // ICD instrumentation: baseline before the halt path runs.
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4449_0068, vbios_pmu::peek(&mut io, vbios_pmu::ITFEN).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0069, vbios_pmu::peek(&mut io, vbios_pmu::ICD_COMMAND).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_006a, vbios_pmu::peek(&mut io, 0x100).unwrap_or(0xffff_ffff));
+    }
+    // GM204 reset before the upload: clear and set the PMU bit of PMC_ENABLE,
+    // which is what `gf100_pmu_reset` does on this chip. The ICD halt proved
+    // one-way (notes 00f0-00f5) and `RESET` does not exist here.
+    match vbios_pmu::pmc_reset(&mut io) {
+        Ok((before, cleared, enabled)) => unsafe {
+            nv_rs_bringup_note(pci, 0x4449_00f6, before);
+            nv_rs_bringup_note(pci, 0x4449_00f7, cleared);
+            nv_rs_bringup_note(pci, 0x4449_00f8, enabled);
+            nv_rs_bringup_note(pci, 0x4449_00f9, vbios_pmu::cpuctl(&mut io).unwrap_or(0xffff_ffff));
+        },
+        Err(_) => unsafe { nv_rs_bringup_note(pci, 0x4449_00f6, 0xffff_ffff) },
+    }
+    let application = match vbios_pmu::load(&mut io, &rom) {
+        Ok(application) => application,
+        Err(error) => {
+            let code = error.errno();
+            unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, code as u32) };
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0013, error.kind()) };
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0014, prom.len() as u32) };
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0015, rom.word(0x1d0).unwrap_or(0xffff_ffff)) };
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0016, rom.word(0x1d4).unwrap_or(0xffff_ffff)) };
+            unsafe { nv_rs_bringup_note(pci, 0x4449_0017, rom.word(0x36c).unwrap_or(0xffff_ffff)) };
+            return Err(code);
+        }
+    };
+    // Run 8: did the data image reach DMEM, and does the kick survive?
+    unsafe {
+        // Did the ICD halt latch, and where did it leave the core?
+        nv_rs_bringup_note(pci, 0x4449_006b, vbios_pmu::peek(&mut io, vbios_pmu::ITFEN).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_006c, vbios_pmu::peek(&mut io, vbios_pmu::ICD_COMMAND).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_006d, vbios_pmu::peek(&mut io, 0x100).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0022, vbios_pmu::peek_dmem(&mut io, 0).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0023, vbios_pmu::peek_dmem(&mut io, 4).unwrap_or(0xffff_ffff));
+        // Where did the argument block say the tables and scripts go, and what
+        // is in DMEM before the core is started?
+        nv_rs_bringup_note(pci, 0x4449_00fa, vbios_pmu::argument(&mut io, application.args_addr.wrapping_add(8), 8).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_00fb, vbios_pmu::argument(&mut io, application.args_addr.wrapping_add(8), 0x10).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_00fc, vbios_pmu::peek_dmem(&mut io, 0x10c).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_00fd, vbios_pmu::peek_dmem(&mut io, 0x114).unwrap_or(0xffff_ffff));
+        // Did the IMEM images land? Boot sits at 0, code at 0x100.
+        nv_rs_bringup_note(pci, 0x4449_0100, vbios_pmu::peek_imem(&mut io, 0).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0101, vbios_pmu::peek_imem(&mut io, 4).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0102, vbios_pmu::peek_imem(&mut io, 0x100).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0103, vbios_pmu::peek_imem(&mut io, 0x104).unwrap_or(0xffff_ffff));
+        // Read-only page probes; every write here is a side effect that can
+        // disturb the running application (the userspace runner reproduces
+        // Devinit completion with none of them).
+        nv_rs_bringup_note(pci, 0x4449_002f, vbios_pmu::peek(&mut io, vbios_pmu::RESET_REGISTER).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0030, vbios_pmu::peek(&mut io, vbios_pmu::IDLE_REGISTER).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0032, vbios_pmu::peek_device(&mut io, 0x200).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0033, vbios_pmu::peek_device(&mut io, 0x80).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0034, vbios_pmu::peek_device(&mut io, 0x20c).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0024, vbios_pmu::kick(&mut io).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_0025, vbios_pmu::status(&mut io).unwrap_or(0xffff_ffff));
+    }
+    let executed = vbios_pmu::execute(&mut io, application.init_addr);
+    unsafe { nv_rs_bringup_note(pci, 0x4449_0026, u32::from(executed.is_err())) };
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4449_00f4, vbios_pmu::peek(&mut io, vbios_pmu::ICD_COMMAND).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_00f5, vbios_pmu::cpuctl(&mut io).unwrap_or(0xffff_ffff));
+    }
+    // gm200_devinit_post waits 2000 ms, one millisecond per read.
+    let mut waited = 0u32;
+    // Run 7 diagnostics: what the start left behind, and the argument block
+    // the application reads its VBIOS table pointers from.
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4449_0019, vbios_pmu::status(&mut io).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_001a, vbios_pmu::cpuctl(&mut io).unwrap_or(0xffff_ffff));
+        nv_rs_bringup_note(pci, 0x4449_001b, vbios_pmu::boot_vector(&mut io).unwrap_or(0xffff_ffff));
+        for (index, address) in [0x10cu32, 0x114, 0x11c, 0x124].into_iter().enumerate() {
+            let word = vbios_pmu::peek_dmem(&mut io, address).unwrap_or(0xffff_ffff);
+            nv_rs_bringup_note(pci, 0x4449_001c + index as u32, word);
+        }
+    }
+    while !vbios_pmu::started(&mut io).map_err(|_| -5)? {
+        if waited == 1 {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4449_0020, vbios_pmu::status(&mut io).unwrap_or(0xffff_ffff));
+                nv_rs_bringup_note(pci, 0x4449_0021, vbios_pmu::cpuctl(&mut io).unwrap_or(0xffff_ffff));
+            }
+        }
+        if waited >= 2000 {
+            let cpuctl = vbios_pmu::cpuctl(&mut io).unwrap_or(0);
+            unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x65) };
+            unsafe { nv_rs_bringup_note(pci, 0x4449_000b, cpuctl) };
+            // The 0x10a040 status word is not a usable oracle on GM204 (it
+            // reads zero even while the core is running), so a timeout here
+            // says nothing about whether Devinit ran. Record the device-level
+            // state and let the caller find out from the FB instead.
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4449_00e0, io.guard.read(0x2_240c).unwrap_or(0xffff_ffff));
+                nv_rs_bringup_note(pci, 0x4449_00e1, io.guard.read(0x1_00ce0).unwrap_or(0xffff_ffff));
+                nv_rs_bringup_note(pci, 0x4449_00e2, io.guard.read(0x11_020c).unwrap_or(0xffff_ffff));
+                // Did the application write anything into DMEM?
+                nv_rs_bringup_note(pci, 0x4449_00fe, vbios_pmu::peek_dmem(&mut io, 0x10c).unwrap_or(0xffff_ffff));
+                nv_rs_bringup_note(pci, 0x4449_00ff, vbios_pmu::peek_dmem(&mut io, 0x114).unwrap_or(0xffff_ffff));
+            }
+            break;
+        }
+        if flcn::Io::delay_us(&mut io, 1_000).is_err() {
+            return Err(-5);
+        }
+        waited += 1;
+    }
+    io.guard.devinit_progress().set(DevinitProgress::BusPending);
+    finish_gp104_bus(io.guard)?;
+    // Devinit has finished, so the engines it initialised can be enabled: stock
+    // sets `PMC_ENABLE` bit 12 (GR) here, and until it is set every FECS/GR
+    // aperture read faults with `0xbadf****` and `gr_bringup` refuses with
+    // -95. Enable it only when the application actually completed.
+    let post = io.guard.read(0x0002_240c).unwrap_or(0);
+    let pmc = io.guard.read(0x0000_0200).unwrap_or(0xffff_ffff);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0130, pmc);
+        nv_rs_bringup_note(pci, 0x4c47_0131, post);
+    }
+    if post & 2 != 0 && pmc != 0xffff_ffff && pmc & 0x1000 == 0 {
+        let _ = io.guard.write(0x0000_0200, pmc | 0x1000);
+        let after = io.guard.read(0x0000_0200).unwrap_or(0xffff_ffff);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0132, after) };
+    }
+    io.guard.devinit_progress().set(DevinitProgress::Idle);
+    Ok(gm204_vram_bytes(io.guard))
 }

@@ -169,7 +169,7 @@ fn rd32(b: &[u8], off: usize) -> Result<u32, Error> {
 /// Computes `(image0_len, uefi_skip)` from PCI expansion ROM headers (`_nv059989rm`).
 /// Logical offsets `< image0_len` live in image 0; logical offsets `>= image0_len`
 /// live in the NVIDIA firmware image after any UEFI (`code_type == 3`) image.
-fn expansion_rom_map(rom: &[u8]) -> (usize, usize) {
+pub fn expansion_rom_map(rom: &[u8]) -> (usize, usize) {
     let mut off = 0usize;
     let mut img0_len = 0usize;
     let mut uefi_skip = 0usize;
